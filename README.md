@@ -54,7 +54,7 @@ flowchart LR
 
 ### Runtime
 - **Python 3.11+** (standard library only, no third-party packages required)
-- **GitHub CLI (`gh`)** authenticated with `project` scope:
+- **`gh`** (GitHub CLI) authenticated with `project` scope (or `GH_TOKEN` in `config/github.env`):
   ```bash
   gh auth login
   gh auth refresh -s project
@@ -64,7 +64,6 @@ flowchart LR
   git config --global user.name "Your Name"
   git config --global user.email "you@example.com"
   ```
-- **`flock`** (from `util-linux`, used by the `systemd` service)
 - **Antigravity CLI (`agy`)** for `HARNESS="agy"`:
   ```bash
   curl -fsSL https://antigravity.google/cli/install.sh | bash
@@ -91,71 +90,41 @@ Note: Disable conflicting built-in GitHub Project workflows that overwrite `Stat
 
 ## Configuration
 
-Create a local config file from the template:
+Configuration is split into three files under `config/` (all `*.env` files are gitignored):
 
 ```bash
-cp config/project.env.example config/project.env
+cp config/github.env.example config/github.env
+cp config/runtime.env.example config/runtime.env
+cp config/harnesses/agy.env.example config/harnesses/agy.env
 ```
 
-| Variable | Description |
-| --- | --- |
-| `PROJECT_OWNER` | GitHub username or organization owning the project |
-| `PROJECT_NUMBER` | Project number from the GitHub Project URL (`.../projects/<number>`) |
-| `GITHUB_REPOS` | Optional space-separated `owner/repo` filter (empty = all repos in project) |
-| `READY_STATUS` | Status value that triggers pickup (default: `Ready`) |
-| `IN_PROGRESS_STATUS` | Status value set while running (default: `In progress`) |
-| `IN_REVIEW_STATUS` | Status value set after Draft PR creation/update (default: `In review`) |
-| `BLOCKED_STATUS` | Status value set when the agent needs human input (default: `Blocked`) |
-| `FAILED_STATUS` | Status value set on failure (default: `Failed`) |
-| `PRIORITY_VALUE` | Value in the `Priority` field for preferred pickup (default: `Priority`) |
-| `MAX_ISSUES_PER_RUN` | Maximum issues selected per run (default: `1`) |
-| `DRY_RUN` | When `true`, logs selected issues without running a wrapper (default: `true`) |
-| `WORK_DIR` | Base directory for repo clones, worktrees, and session state (default: `$HOME/agent-work`) |
-| `HARNESS` | Harness adapter name under `scripts/harnesses/` (default: `agy`) |
-| `TIMEOUT_SECONDS` | Max runtime per harness invocation in seconds (default: `1800`) |
-| `CLEANUP_WORKTREE` | Remove temporary worktree on completion when `true` (default: `true`; preserved on `Blocked`) |
-| `PROMPT_TEMPLATE` | Optional path to a custom workflow prompt (default: `prompts/issue-default.md`) |
-| `AGY_MODEL` | Optional `agy` model ID from `agy models` (empty = account default) |
-| `AGY_EFFORT` | Optional `agy` effort level (`low`, `medium`, `high`, `xhigh`; leave empty if `AGY_MODEL` already specifies a tier) |
+- **`config/github.env`**: `GH_TOKEN` (optional), `PROJECT_OWNER`, `PROJECT_NUMBER`, `GITHUB_REPOS`, and Project status/priority names (`READY_STATUS`, `IN_PROGRESS_STATUS`, `IN_REVIEW_STATUS`, `BLOCKED_STATUS`, `FAILED_STATUS`, `PRIORITY_VALUE`).
+- **`config/runtime.env`**: `POLL_INTERVAL_SECONDS` (default: `120`), `MAX_ISSUES_PER_RUN`, `DRY_RUN`, `WORK_DIR`, `HARNESS` (default: `agy`), `TIMEOUT_SECONDS`, `CLEANUP_WORKTREE`, `PROMPT_TEMPLATE`.
+- **`config/harnesses/<harness>.env`**: Harness-specific settings passed only to the harness adapter (e.g., `AGY_MODEL`, `AGY_EFFORT` in `config/harnesses/agy.env`).
 
 ## Usage
 
-Run a manual poll:
+Run a single poll:
 
 ```bash
 ./scripts/poll_issues.py
 ```
 
-To use an alternate config file:
+Run continuously in watch mode (polls every `POLL_INTERVAL_SECONDS` after each completed cycle):
 
 ```bash
-CONFIG_FILE=/path/to/custom.env ./scripts/poll_issues.py
+./scripts/poll_issues.py --watch
+./scripts/poll_issues.py --watch --interval 60
+```
+
+To use an alternate config directory:
+
+```bash
+CONFIG_DIR=/path/to/config ./scripts/poll_issues.py --watch
 ```
 
 Run the unit tests:
 
 ```bash
 python3 -m unittest discover -s tests -v
-```
-
-## Automated Operation (`systemd`)
-
-Unit files in `systemd/` run `scripts/poll_issues.py` 1 minute after boot and 2 minutes after each completed run (`OnUnitInactiveSec=2min`), guarded by `flock` against overlapping runs.
-
-Enable as a user timer (expects the repo at `~/repositories/remote-agents`):
-
-```bash
-mkdir -p ~/.config/systemd/user
-ln -sf ~/repositories/remote-agents/systemd/remote-agents.service ~/.config/systemd/user/
-ln -sf ~/repositories/remote-agents/systemd/remote-agents.timer ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now remote-agents.timer
-sudo loginctl enable-linger "$USER"
-```
-
-Check timer status and logs:
-
-```bash
-systemctl --user list-timers remote-agents.timer
-journalctl --user -u remote-agents.service -f
 ```

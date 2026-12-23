@@ -1,3 +1,4 @@
-project.env
+config/*.env
+config/harnesses/*.env
 __pycache__/
 *.pyc

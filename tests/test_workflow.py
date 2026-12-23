@@ -10,19 +10,36 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
-from poll_issues import load_env, select_candidates
+from poll_issues import load_config, load_env, load_harness_env, select_candidates
 from run_issue import BOT_MARKER, build_prompt, filter_comments, load_state, save_state
 
 
 class TestWorkflow(unittest.TestCase):
     def test_load_env_parses_quotes_and_ignores_comments(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            p = Path(tmp) / "project.env"
+            p = Path(tmp) / "github.env"
             p.write_text('# comment\nPROJECT_OWNER="alice"\nPROJECT_NUMBER=\'1\'\nDRY_RUN=false\n', encoding="utf-8")
             env = load_env(p)
             self.assertEqual(env["PROJECT_OWNER"], "alice")
             self.assertEqual(env["PROJECT_NUMBER"], "1")
             self.assertEqual(env["DRY_RUN"], "false")
+
+    def test_load_config_and_harness_env_split(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp)
+            (cfg / "harnesses").mkdir()
+            (cfg / "github.env").write_text('PROJECT_OWNER="alice"\nPROJECT_NUMBER="2"\n', encoding="utf-8")
+            (cfg / "runtime.env").write_text('HARNESS="agy"\nPOLL_INTERVAL_SECONDS=60\n', encoding="utf-8")
+            (cfg / "harnesses" / "agy.env").write_text('AGY_MODEL="model-x"\n', encoding="utf-8")
+
+            merged = load_config(cfg)
+            self.assertEqual(merged["PROJECT_OWNER"], "alice")
+            self.assertEqual(merged["POLL_INTERVAL_SECONDS"], "60")
+            self.assertNotIn("AGY_MODEL", merged)
+
+            harness_env = load_harness_env("agy", cfg)
+            self.assertEqual(harness_env["AGY_MODEL"], "model-x")
+            self.assertEqual(load_harness_env("missing", cfg), {})
 
     def test_select_candidates_filters_and_prioritizes(self) -> None:
         items: list[dict[str, Any]] = [

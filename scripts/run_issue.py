@@ -16,7 +16,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
-from poll_issues import load_env
+from poll_issues import load_config, load_harness_env
 
 BOT_MARKER = "<!-- remote-agents -->"
 
@@ -156,7 +156,9 @@ def _fetch_pr_comments(repo: str, pr_number: int) -> list[dict[str, Any]]:
 
 
 def run_issue(repo: str, issue_number: int, item_id: str) -> str:
-    env = load_env()
+    env = load_config()
+    if env.get("GH_TOKEN"):
+        os.environ["GH_TOKEN"] = env["GH_TOKEN"]
     owner = env["PROJECT_OWNER"]
     project_number = env["PROJECT_NUMBER"]
     in_progress = env.get("IN_PROGRESS_STATUS") or "In progress"
@@ -165,6 +167,7 @@ def run_issue(repo: str, issue_number: int, item_id: str) -> str:
     failed_status = env.get("FAILED_STATUS") or "Failed"
     work_dir = Path(env.get("WORK_DIR") or (Path.home() / "agent-work")).expanduser()
     harness = env.get("HARNESS") or "agy"
+    harness_env = load_harness_env(harness)
     timeout_sec = int(env.get("TIMEOUT_SECONDS") or "1800")
     cleanup_wt = (env.get("CLEANUP_WORKTREE") or "true").lower() == "true"
     template = Path(env["PROMPT_TEMPLATE"]).expanduser() if env.get("PROMPT_TEMPLATE") else REPO_ROOT / "prompts" / "issue-default.md"
@@ -267,7 +270,7 @@ def run_issue(repo: str, issue_number: int, item_id: str) -> str:
         summary_file.unlink(missing_ok=True)
 
         run_env = os.environ.copy()
-        run_env.update(env)
+        run_env.update(harness_env)
         run_env.update({"SESSION_ID": session_id, "SESSION_OUT_FILE": str(session_out), "RESPONSE_OUT_FILE": str(response_out)})
 
         print(f"[run] Running harness '{harness}' for {repo}#{issue_number} (timeout: {timeout_sec}s)")
