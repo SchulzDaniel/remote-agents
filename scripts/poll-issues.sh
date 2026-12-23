@@ -81,7 +81,7 @@ if [[ "$count" -eq 0 ]]; then
 fi
 
 # Dispatch selected issues to the wrapper script (or log in dry-run mode)
-while IFS=$'\t' read -r item_id repo number priority title url; do
+while IFS=$'\x1f' read -r item_id repo number priority title url; do
   prio_tag=""
   if [[ "$priority" == "$PRIORITY_VALUE" ]]; then
     prio_tag=" [PRIORITY]"
@@ -97,6 +97,6 @@ while IFS=$'\t' read -r item_id repo number priority title url; do
     echo "[poll] Wrapper not found: $SCRIPT_DIR/run-issue.sh" >&2
   fi
 done < <(
-  jq -r '.[] | [.id, .content.repository, .content.number, (.priority // .Priority // ""), .content.title, .content.url] | @tsv' \
+  jq -r '.[] | [.id, .content.repository, (.content.number | tostring), (.priority // .Priority // ""), .content.title, .content.url] | join("\u001f")' \
     <<<"$candidates_json"
 )
