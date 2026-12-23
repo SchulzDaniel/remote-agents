@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = REPO_ROOT / "config" / "project.env"
@@ -31,7 +32,7 @@ def load_env(path: Path | None = None) -> dict[str, str]:
     return values
 
 
-def select_candidates(items: list[dict], env: dict[str, str]) -> list[dict]:
+def select_candidates(items: list[dict[str, Any]], env: dict[str, str]) -> list[dict[str, Any]]:
     ready = env.get("READY_STATUS") or "Ready"
     prio = env.get("PRIORITY_VALUE") or "Priority"
     allowed = set(env.get("GITHUB_REPOS", "").split())

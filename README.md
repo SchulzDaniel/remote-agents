@@ -1,5 +1,9 @@
 # remote-agents
 
+[![Tests](https://github.com/SchulzDaniel/remote-agents/actions/workflows/test.yml/badge.svg)](https://github.com/SchulzDaniel/remote-agents/actions/workflows/test.yml)
+[![Linting](https://github.com/SchulzDaniel/remote-agents/actions/workflows/linting.yml/badge.svg)](https://github.com/SchulzDaniel/remote-agents/actions/workflows/linting.yml)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
+
 Modular scripts and configuration for running autonomous coding agents triggered by a GitHub Project board.
 
 ## Workflow
@@ -46,25 +50,34 @@ flowchart LR
 
 - `issue-default.md`: Harness-independent workflow instructions (including `.agent-summary.md` and `.agent-blocked.md` conventions). Repository-specific rules belong in `AGENTS.md` / `GEMINI.md` inside each target repository.
 
-## Prerequisites
+## Requirements
 
-- `gh` (GitHub CLI) authenticated with `project` scope:
+### Runtime
+- **Python 3.10+** (standard library only, no third-party packages required)
+- **GitHub CLI (`gh`)** authenticated with `project` scope:
   ```bash
   gh auth login
   gh auth refresh -s project
   ```
-- `python3` (standard library only, no external packages required)
-- `git`, `flock`
-- Git identity configured for commits:
+- **Git** with commit identity configured:
   ```bash
   git config --global user.name "Your Name"
   git config --global user.email "you@example.com"
   ```
-- For `HARNESS="agy"`: Antigravity CLI installed and authenticated:
+- **`flock`** (from `util-linux`, used by the `systemd` service)
+- **Antigravity CLI (`agy`)** for `HARNESS="agy"`:
   ```bash
   curl -fsSL https://antigravity.google/cli/install.sh | bash
   agy login --no-browser
   agy login --status
+  ```
+
+### Development / CI (optional)
+- `ruff` and `mypy` for local linting and type checking:
+  ```bash
+  pip install ruff mypy
+  ruff check .
+  MYPYPATH=scripts mypy scripts tests
   ```
 
 ## GitHub Project Setup

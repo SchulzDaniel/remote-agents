@@ -10,6 +10,7 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
@@ -18,6 +19,12 @@ sys.path.insert(0, str(SCRIPT_DIR))
 from poll_issues import load_env  # noqa: E402
 
 BOT_MARKER = "<!-- remote-agents -->"
+
+
+class HarnessError(RuntimeError):
+    def __init__(self, message: str, log_output: str = "") -> None:
+        super().__init__(message)
+        self.log_output = log_output
 
 
 def _run(cmd: list[str], *, check: bool = True, env: dict[str, str] | None = None, timeout: int | None = None) -> subprocess.CompletedProcess[str]:
@@ -32,7 +39,7 @@ def _git(repo_dir: Path, *args: str, check: bool = True) -> subprocess.Completed
     return _run(["git", "-C", str(repo_dir), *args], check=check)
 
 
-def filter_comments(comments: list[dict], since: str = "") -> list[dict]:
+def filter_comments(comments: list[dict[str, Any]], since: str = "") -> list[dict[str, Any]]:
     """Keep non-empty human comments created after `since`."""
     result = []
     for c in comments:
@@ -46,7 +53,7 @@ def filter_comments(comments: list[dict], since: str = "") -> list[dict]:
     return result
 
 
-def format_comments(comments: list[dict]) -> str:
+def format_comments(comments: list[dict[str, Any]]) -> str:
     lines = []
     for c in comments:
         loc = f" on `{c['path']}`" if c.get("path") else ""
@@ -61,8 +68,8 @@ def build_prompt(
     issue_number: int,
     title: str,
     body: str,
-    issue_comments: list[dict],
-    pr_comments: list[dict],
+    issue_comments: list[dict[str, Any]],
+    pr_comments: list[dict[str, Any]],
     session_id: str = "",
     template_path: Path | None = None,
 ) -> str:
@@ -129,8 +136,8 @@ def _set_status(project_id: str, field_id: str, options: dict[str, str], item_id
     _gh("project", "item-edit", "--id", item_id, "--project-id", project_id, "--field-id", field_id, "--single-select-option-id", opt_id)
 
 
-def _fetch_pr_comments(repo: str, pr_number: int) -> list[dict]:
-    collected: list[dict] = []
+def _fetch_pr_comments(repo: str, pr_number: int) -> list[dict[str, Any]]:
+    collected: list[dict[str, Any]] = []
     try:
         view = json.loads(_gh("pr", "view", str(pr_number), "--repo", repo, "--json", "comments,reviews"))
     except (subprocess.CalledProcessError, json.JSONDecodeError):
@@ -270,9 +277,10 @@ def run_issue(repo: str, issue_number: int, item_id: str) -> str:
         if new_sid:
             session_id = new_sid
         if proc.returncode != 0:
-            err = RuntimeError(f"Harness exited with code {proc.returncode}")
-            err.log_output = (proc.stdout or "") + (proc.stderr or "")  # type: ignore[attr-defined]
-            raise err
+            raise HarnessError(
+                f"Harness exited with code {proc.returncode}",
+                log_output=(proc.stdout or "") + (proc.stderr or ""),
+            )
 
         # Handle Blocked signal from harness
         if blocked_file.is_file() and blocked_file.read_text(encoding="utf-8").strip():
@@ -321,25 +329,26 @@ def run_issue(repo: str, issue_number: int, item_id: str) -> str:
         print(f"[run] Done: Draft PR ready ({pr_url}) and moved to '{in_review}'")
         return "in_review"
 
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         print(f"[run] Failed at step '{step}': {exc}", file=sys.stderr)
         if session_id:
             try:
                 save_state(state_path, session_id)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
         if locked and meta:
-            log_tail = "\n".join((getattr(exc, "log_output", "") or "").splitlines()[-20:]).strip()
+            log_output = exc.log_output if isinstance(exc, HarnessError) else ""
+            log_tail = "\n".join(log_output.splitlines()[-20:]).strip()
             msg = f"{BOT_MARKER}\nAgent run failed during step `{step}`: {exc}"
             if log_tail:
                 msg += f"\n\n```\n{log_tail}\n```"
             try:
                 _gh("issue", "comment", str(issue_number), "--repo", repo, "--body", msg)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
             try:
                 _set_status(*meta, item_id, failed_status)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
         raise
     finally:
@@ -357,7 +366,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         run_issue(args[0], int(args[1]), args[2])
         return 0
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
