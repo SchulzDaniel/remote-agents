@@ -390,7 +390,10 @@ def run_issue(repo: str, issue_number: int, item_id: str) -> str:
             _git(worktree, "add", "-A")
             _git(worktree, "commit", "-m", f"Implement #{issue_number}: {title}", "--quiet")
         if int(_git(worktree, "rev-list", "--count", f"{start_head}..HEAD").stdout.strip() or "0") == 0:
-            raise RuntimeError("Harness produced no changes")
+            raise HarnessError(
+                "Harness produced no changes",
+                log_output=summary or (proc.stdout or "") + (proc.stderr or ""),
+            )
 
         step = "push-and-pr"
         print(f"[run] Pushing branch '{branch}'")
