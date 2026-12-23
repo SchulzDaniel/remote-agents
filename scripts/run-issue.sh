@@ -163,7 +163,14 @@ if [[ -d "$WORKTREE_DIR" ]]; then
 fi
 git -C "$BASE_REPO_DIR" worktree prune
 
-git -C "$BASE_REPO_DIR" worktree add -B "$branch_name" "$WORKTREE_DIR" "origin/$default_branch" --quiet
+if git -C "$BASE_REPO_DIR" show-ref --verify --quiet "refs/remotes/origin/$branch_name"; then
+  base_ref="origin/$branch_name"
+  echo "[run] Continuing existing branch '$branch_name'"
+else
+  base_ref="origin/$default_branch"
+fi
+
+git -C "$BASE_REPO_DIR" worktree add -B "$branch_name" "$WORKTREE_DIR" "$base_ref" --quiet
 
 # Build prompt file and execute configured harness with timeout
 CURRENT_STEP="run-harness"
@@ -186,26 +193,39 @@ if [[ -n "$(git -C "$WORKTREE_DIR" status --porcelain)" ]]; then
   git -C "$WORKTREE_DIR" commit -m "Implement #${ISSUE_NUMBER}: ${issue_title}" --quiet
 fi
 
-commit_count="$(git -C "$WORKTREE_DIR" rev-list --count "origin/${default_branch}..HEAD")"
+commit_count="$(git -C "$WORKTREE_DIR" rev-list --count "${base_ref}..HEAD")"
 if [[ "$commit_count" -eq 0 ]]; then
   echo "Harness produced no changes" >>"$LOG_FILE"
   false
 fi
 
-# Push branch and open Draft PR
+# Push branch and create or reuse Draft PR
 CURRENT_STEP="push-and-pr"
-echo "[run] Pushing branch '$branch_name' and creating Draft PR"
+echo "[run] Pushing branch '$branch_name'"
 git -C "$WORKTREE_DIR" push -u origin "$branch_name" --quiet
 
 pr_url="$(
-  gh pr create \
+  gh pr list \
     --repo "$REPO" \
     --head "$branch_name" \
-    --base "$default_branch" \
-    --draft \
-    --title "$issue_title" \
-    --body "Closes #${ISSUE_NUMBER}"
+    --state open \
+    --json url \
+    --jq '.[0].url // ""'
 )"
+
+if [[ -n "$pr_url" ]]; then
+  echo "[run] Reusing existing open PR ($pr_url)"
+else
+  pr_url="$(
+    gh pr create \
+      --repo "$REPO" \
+      --head "$branch_name" \
+      --base "$default_branch" \
+      --draft \
+      --title "$issue_title" \
+      --body "Closes #${ISSUE_NUMBER}"
+  )"
+fi
 
 # Move item to In review
 CURRENT_STEP="set-in-review"
