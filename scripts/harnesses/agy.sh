@@ -10,7 +10,10 @@ if ! command -v agy >/dev/null 2>&1; then
   exit 1
 fi
 
-if ! agy login --status >/dev/null 2>&1; then
+# Ensure agy uses file-based token storage in headless runners (e.g., systemd)
+export SSH_CONNECTION="${SSH_CONNECTION:-1}"
+
+if ! agy login --status >/dev/null; then
   echo "Error: agy is not authenticated (run 'agy login --no-browser')" >&2
   exit 1
 fi
