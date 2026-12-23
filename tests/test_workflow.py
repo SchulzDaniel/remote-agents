@@ -10,7 +10,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
-from poll_issues import load_config, load_env, load_harness_env, select_candidates
+from poll_issues import dispatch_candidates, load_config, load_env, load_harness_env, select_candidates
 from run_issue import BOT_MARKER, build_prompt, build_worker_cmd, filter_comments, load_state, save_state
 
 
@@ -116,6 +116,25 @@ class TestWorkflow(unittest.TestCase):
         self.assertIn("AGY_MODEL=model-x", cmd)
         self.assertIn("SESSION_ID=conv-1", cmd)
         self.assertEqual(cmd[-3:], ["/app/scripts/harnesses/agy.py", "/work/runs/owner-demo-issue-1", "/work/tmp/prompt-1"])
+
+    def test_dispatch_candidates_runs_in_parallel(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            marker_dir = Path(tmp)
+            fake_runner = marker_dir / "fake_runner.py"
+            fake_runner.write_text(
+                "import sys\n"
+                "from pathlib import Path\n"
+                f"Path({str(marker_dir)!r}, f'done-{{sys.argv[2]}}').write_text(sys.argv[1])\n",
+                encoding="utf-8",
+            )
+            candidates: list[dict[str, Any]] = [
+                {"id": "PVTI_1", "repo": "owner/demo", "number": 1},
+                {"id": "PVTI_2", "repo": "owner/demo", "number": 2},
+            ]
+            code = dispatch_candidates(candidates, fake_runner)
+            self.assertEqual(code, 0)
+            self.assertTrue((marker_dir / "done-1").is_file())
+            self.assertTrue((marker_dir / "done-2").is_file())
 
 
 if __name__ == "__main__":

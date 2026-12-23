@@ -85,7 +85,7 @@ cp config/prompts/issue.md.example config/prompts/issue.md
 ```
 
 - **`config/github.env`**: `GH_TOKEN`, `GIT_USER_NAME`, `GIT_USER_EMAIL`, `PROJECT_OWNER`, `PROJECT_NUMBER`, `GITHUB_REPOS`.
-- **`config/runtime.env`**: `POLL_INTERVAL_SECONDS` (default: `120`), `MAX_ISSUES_PER_RUN`, `DRY_RUN`, `HARNESS` (default: `agy`), `WORKER_IMAGE` (default: `remote-agents-worker:latest`), `TIMEOUT_SECONDS`.
+- **`config/runtime.env`**: `POLL_INTERVAL_SECONDS` (default: `120`), `MAX_ISSUES_PER_RUN` (when `> 1`, selected workers run in parallel), `DRY_RUN`, `HARNESS` (default: `agy`), `WORKER_IMAGE` (default: `remote-agents-worker:latest`), `TIMEOUT_SECONDS`.
 - **`config/harnesses/<harness>.env`**: Harness-specific settings passed only to the worker container (e.g., `AGY_MODEL`, `AGY_EFFORT` in `config/harnesses/agy.env`).
 - **`config/prompts/issue.md`**: Customizable workflow prompt prepended to every new issue run (falls back to `config/prompts/issue.md.example` if omitted).
 

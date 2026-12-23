@@ -87,6 +87,27 @@ def select_candidates(items: list[dict[str, Any]], env: dict[str, str]) -> list[
     return candidates[:limit]
 
 
+def dispatch_candidates(candidates: list[dict[str, Any]], runner: Path) -> int:
+    """Run all selected candidates in parallel subprocesses and wait for completion."""
+    procs: list[tuple[dict[str, Any], subprocess.Popen[bytes]]] = []
+    for item in candidates:
+        proc = subprocess.Popen(
+            [sys.executable, str(runner), item["repo"], str(item["number"]), item["id"]]
+        )
+        procs.append((item, proc))
+
+    failed = False
+    for item, proc in procs:
+        code = proc.wait()
+        if code != 0:
+            print(
+                f"[poll] Worker failed for {item['repo']}#{item['number']} (exit code: {code})",
+                file=sys.stderr,
+            )
+            failed = True
+    return 1 if failed else 0
+
+
 def poll_once(env: dict[str, str]) -> int:
     owner = env.get("PROJECT_OWNER", "").strip()
     number = env.get("PROJECT_NUMBER", "").strip()
@@ -113,18 +134,19 @@ def poll_once(env: dict[str, str]) -> int:
         print("[poll] Done: no ready issues found")
         return 0
 
-    runner = Path(__file__).resolve().parent / "run_issue.py"
     for item in candidates:
         tag = " [PRIORITY]" if item["priority"] == PRIORITY_VALUE else ""
         print(f"[poll] Selected{tag}: {item['repo']}#{item['number']} - {item['title']} ({item['url']})")
         if dry_run:
             print(f"[poll] DRY_RUN=true, skipping execution for {item['repo']}#{item['number']} (item: {item['id']})")
-        else:
-            subprocess.run(
-                [sys.executable, str(runner), item["repo"], str(item["number"]), item["id"]],
-                check=True,
-            )
-    return 0
+
+    if dry_run:
+        return 0
+
+    runner = Path(__file__).resolve().parent / "run_issue.py"
+    if len(candidates) > 1:
+        print(f"[poll] Dispatching {len(candidates)} issues in parallel")
+    return dispatch_candidates(candidates, runner)
 
 
 def main(argv: list[str] | None = None) -> int:

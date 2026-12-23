@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 import json
 import os
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -206,22 +209,36 @@ def build_worker_cmd(
     return cmd
 
 
-def _configure_git_identity(env: dict[str, str]) -> None:
-    if env.get("GH_TOKEN"):
-        os.environ["GH_TOKEN"] = env["GH_TOKEN"]
-        _run(["gh", "auth", "setup-git"], check=False)
-    if env.get("GIT_USER_NAME"):
-        _run(["git", "config", "--global", "user.name", env["GIT_USER_NAME"]], check=False)
-    if env.get("GIT_USER_EMAIL"):
-        _run(["git", "config", "--global", "user.email", env["GIT_USER_EMAIL"]], check=False)
+@contextmanager
+def _file_lock(lock_path: Path) -> Iterator[None]:
+    """Serialize concurrent access to shared git state across parallel workers."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("w", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _configure_git_identity(env: dict[str, str], lock_path: Path) -> None:
+    with _file_lock(lock_path):
+        if env.get("GH_TOKEN"):
+            os.environ["GH_TOKEN"] = env["GH_TOKEN"]
+            _run(["gh", "auth", "setup-git"], check=False)
+        git_name = env.get("GIT_USER_NAME") or "Remote Agent"
+        git_email = env.get("GIT_USER_EMAIL") or "agent@example.com"
+        _run(["git", "config", "--global", "user.name", git_name], check=False)
+        _run(["git", "config", "--global", "user.email", git_email], check=False)
+        _run(["git", "config", "--global", "--add", "safe.directory", "*"], check=False)
 
 
 def run_issue(repo: str, issue_number: int, item_id: str) -> str:
     env = load_config()
-    _configure_git_identity(env)
     owner = env["PROJECT_OWNER"]
     project_number = env["PROJECT_NUMBER"]
     work_dir = Path(os.environ.get("WORK_DIR") or env.get("WORK_DIR") or "/work").expanduser()
+    _configure_git_identity(env, work_dir / "locks" / "gitconfig.lock")
     work_volume = os.environ.get("WORK_VOLUME") or "remote-agents-work"
     agy_auth_volume = os.environ.get("AGY_AUTH_VOLUME") or "remote-agents-agy-auth"
     worker_image = env.get("WORKER_IMAGE") or "remote-agents-worker:latest"
@@ -238,6 +255,7 @@ def run_issue(repo: str, issue_number: int, item_id: str) -> str:
     worktree = work_dir / "runs" / f"{slug}-issue-{issue_number}"
     branch = f"agent/issue-{issue_number}"
     state_path = work_dir / "state" / f"{slug}-issue-{issue_number}.json"
+    repo_lock = work_dir / "locks" / f"{slug}.lock"
     container_name = f"remote-agent-{slug}-{issue_number}-{os.getpid()}"
 
     step = "init"
@@ -266,33 +284,34 @@ def run_issue(repo: str, issue_number: int, item_id: str) -> str:
         ]
 
         step = "prepare-worktree"
-        base_repo.parent.mkdir(parents=True, exist_ok=True)
-        worktree.parent.mkdir(parents=True, exist_ok=True)
-        if not (base_repo / ".git").is_dir():
-            _gh("repo", "clone", repo, str(base_repo), "--", "--quiet")
-        else:
-            _git(base_repo, "fetch", "origin", "--prune", "--quiet")
+        with _file_lock(repo_lock):
+            base_repo.parent.mkdir(parents=True, exist_ok=True)
+            worktree.parent.mkdir(parents=True, exist_ok=True)
+            if not (base_repo / ".git").is_dir():
+                _gh("repo", "clone", repo, str(base_repo), "--", "--quiet")
+            else:
+                _git(base_repo, "fetch", "origin", "--prune", "--quiet")
 
-        head_ref = _git(base_repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", check=False)
-        default_branch = head_ref.stdout.strip().removeprefix("origin/") if head_ref.returncode == 0 and head_ref.stdout.strip() else "main"
+            head_ref = _git(base_repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", check=False)
+            default_branch = head_ref.stdout.strip().removeprefix("origin/") if head_ref.returncode == 0 and head_ref.stdout.strip() else "main"
 
-        state = load_state(state_path)
-        local_wt = (worktree / ".git").exists()
-        remote_br = _git(base_repo, "show-ref", "--verify", "--quiet", f"refs/remotes/origin/{branch}", check=False).returncode == 0
+            state = load_state(state_path)
+            local_wt = (worktree / ".git").exists()
+            remote_br = _git(base_repo, "show-ref", "--verify", "--quiet", f"refs/remotes/origin/{branch}", check=False).returncode == 0
 
-        # Reset session if both remote branch and local worktree are gone
-        if not local_wt and not remote_br:
-            state = {"session_id": "", "last_run_at": ""}
-        session_id = state["session_id"]
+            # Reset session if both remote branch and local worktree are gone
+            if not local_wt and not remote_br:
+                state = {"session_id": "", "last_run_at": ""}
+            session_id = state["session_id"]
 
-        if local_wt:
-            print(f"[run] Reusing existing worktree for '{branch}'")
-        else:
-            _git(base_repo, "worktree", "prune")
-            base_ref = f"origin/{branch}" if remote_br else f"origin/{default_branch}"
-            if remote_br:
-                print(f"[run] Continuing existing branch '{branch}'")
-            _git(base_repo, "worktree", "add", "-B", branch, str(worktree), base_ref, "--quiet")
+            if local_wt:
+                print(f"[run] Reusing existing worktree for '{branch}'")
+            else:
+                _git(base_repo, "worktree", "prune")
+                base_ref = f"origin/{branch}" if remote_br else f"origin/{default_branch}"
+                if remote_br:
+                    print(f"[run] Continuing existing branch '{branch}'")
+                _git(base_repo, "worktree", "add", "-B", branch, str(worktree), base_ref, "--quiet")
 
         start_head = _git(worktree, "rev-parse", "HEAD").stdout.strip()
 
@@ -422,8 +441,15 @@ def run_issue(repo: str, issue_number: int, item_id: str) -> str:
             except OSError as save_err:
                 print(f"[run] Warning: failed to save state: {save_err}", file=sys.stderr)
         if locked and meta:
-            log_output = exc.log_output if isinstance(exc, HarnessError) else ""
+            if isinstance(exc, HarnessError):
+                log_output = exc.log_output
+            elif isinstance(exc, subprocess.CalledProcessError):
+                log_output = (exc.stdout or "") + (exc.stderr or "")
+            else:
+                log_output = ""
             log_tail = "\n".join(log_output.splitlines()[-20:]).strip()
+            if log_tail:
+                print(log_tail, file=sys.stderr)
             msg = f"{BOT_MARKER}\nAgent run failed during step `{step}`: {exc}"
             if log_tail:
                 msg += f"\n\n```\n{log_tail}\n```"
@@ -440,7 +466,8 @@ def run_issue(repo: str, issue_number: int, item_id: str) -> str:
         for f in tmp_files:
             f.unlink(missing_ok=True)
         if not keep_wt and worktree.exists() and (base_repo / ".git").is_dir():
-            _git(base_repo, "worktree", "remove", "--force", str(worktree), check=False)
+            with _file_lock(repo_lock):
+                _git(base_repo, "worktree", "remove", "--force", str(worktree), check=False)
 
 
 def main(argv: list[str] | None = None) -> int:
