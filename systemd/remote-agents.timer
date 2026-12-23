@@ -1,0 +1,10 @@
+[Unit]
+Description=Run remote-agents poller periodically
+
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=2min
+Unit=remote-agents.service
+
+[Install]
+WantedBy=timers.target
