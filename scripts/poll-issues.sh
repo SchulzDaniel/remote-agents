@@ -59,9 +59,10 @@ candidates_json="$(
     | map(
         select(.content.type == "Issue")
         | select((.status // .Status // "") == $ready)
+        | .content.repository as $repo
         | select(
             ($allowed_repos | length) == 0
-            or ($allowed_repos | index(.content.repository)) != null
+            or ($allowed_repos | index($repo)) != null
           )
       )
     | sort_by(
