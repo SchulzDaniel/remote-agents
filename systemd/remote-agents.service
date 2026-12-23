@@ -7,4 +7,4 @@ Wants=network-online.target
 Type=oneshot
 WorkingDirectory=%h/repositories/remote-agents
 Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
-ExecStart=/usr/bin/flock -n %t/remote-agents.lock %h/repositories/remote-agents/scripts/poll-issues.sh
+ExecStart=/usr/bin/flock -n %t/remote-agents.lock %h/repositories/remote-agents/scripts/poll_issues.py

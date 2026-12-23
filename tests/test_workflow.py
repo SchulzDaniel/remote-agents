@@ -1,0 +1,82 @@
+"""Unit tests for poll_issues.py and run_issue.py."""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+
+from poll_issues import load_env, select_candidates  # noqa: E402
+from run_issue import BOT_MARKER, build_prompt, filter_comments, load_state, save_state  # noqa: E402
+
+
+class TestWorkflow(unittest.TestCase):
+    def test_load_env_parses_quotes_and_ignores_comments(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "project.env"
+            p.write_text('# comment\nPROJECT_OWNER="alice"\nPROJECT_NUMBER=\'1\'\nDRY_RUN=false\n', encoding="utf-8")
+            env = load_env(p)
+            self.assertEqual(env["PROJECT_OWNER"], "alice")
+            self.assertEqual(env["PROJECT_NUMBER"], "1")
+            self.assertEqual(env["DRY_RUN"], "false")
+
+    def test_select_candidates_filters_and_prioritizes(self) -> None:
+        items = [
+            {"id": "1", "status": "Backlog", "priority": "Priority", "content": {"type": "Issue", "repository": "owner/demo", "number": 1, "title": "A", "url": "https://example.com/1"}},
+            {"id": "2", "status": "Ready", "priority": "Priority", "content": {"type": "Issue", "repository": "owner/other", "number": 2, "title": "B", "url": "https://example.com/2"}},
+            {"id": "3", "status": "Ready", "priority": "", "content": {"type": "Issue", "repository": "owner/demo", "number": 3, "title": "C", "url": "https://example.com/3"}},
+            {"id": "4", "status": "Ready", "priority": "Priority", "content": {"type": "Issue", "repository": "owner/demo", "number": 4, "title": "D", "url": "https://example.com/4"}},
+        ]
+        env = {"GITHUB_REPOS": "owner/demo", "READY_STATUS": "Ready", "PRIORITY_VALUE": "Priority", "MAX_ISSUES_PER_RUN": "2"}
+        selected = select_candidates(items, env)
+        self.assertEqual([c["number"] for c in selected], [4, 3])
+
+    def test_filter_comments_ignores_bot_and_old_entries(self) -> None:
+        comments = [
+            {"author": "alice", "ts": "2026-01-01T10:00:00Z", "body": "Old"},
+            {"author": "bot", "ts": "2026-01-01T12:05:00Z", "body": f"{BOT_MARKER}\nAuto message"},
+            {"author": "alice", "ts": "2026-01-01T12:10:00Z", "body": "Please fix X"},
+        ]
+        kept = filter_comments(comments, since="2026-01-01T12:00:00Z")
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["body"], "Please fix X")
+
+    def test_build_prompt_fresh_and_resume(self) -> None:
+        fresh = build_prompt(
+            repo="owner/demo",
+            issue_number=1,
+            title="Init",
+            body="Create scaffold",
+            issue_comments=[],
+            pr_comments=[],
+        )
+        self.assertIn("Repository: owner/demo", fresh)
+        self.assertIn("Create scaffold", fresh)
+
+        resumed = build_prompt(
+            repo="owner/demo",
+            issue_number=1,
+            title="Init",
+            body="Create scaffold",
+            issue_comments=[{"author": "alice", "ts": "2026-01-01T12:10:00Z", "body": "Use option B"}],
+            pr_comments=[{"author": "alice", "ts": "2026-01-01T12:12:00Z", "body": "Rename var", "path": "app.py"}],
+            session_id="conv-123",
+        )
+        self.assertIn("Resuming work on owner/demo#1", resumed)
+        self.assertNotIn("Create scaffold", resumed)
+        self.assertIn("Use option B", resumed)
+        self.assertIn("on `app.py`", resumed)
+
+    def test_state_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "owner-demo-issue-1.json"
+            self.assertEqual(load_state(p), {"session_id": "", "last_run_at": ""})
+            save_state(p, "conv-99", timestamp="2026-01-01T12:00:00Z")
+            self.assertEqual(load_state(p), {"session_id": "conv-99", "last_run_at": "2026-01-01T12:00:00Z"})
+
+
+if __name__ == "__main__":
+    unittest.main()

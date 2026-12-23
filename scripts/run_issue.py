@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""Orchestrate a single GitHub issue from pickup to Draft PR, Blocked, or Failed."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
+sys.path.insert(0, str(SCRIPT_DIR))
+
+from poll_issues import load_env  # noqa: E402
+
+BOT_MARKER = "<!-- remote-agents -->"
+
+
+def _run(cmd: list[str], *, check: bool = True, env: dict[str, str] | None = None, timeout: int | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, check=check, capture_output=True, text=True, env=env, timeout=timeout)
+
+
+def _gh(*args: str) -> str:
+    return _run(["gh", *args]).stdout
+
+
+def _git(repo_dir: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    return _run(["git", "-C", str(repo_dir), *args], check=check)
+
+
+def filter_comments(comments: list[dict], since: str = "") -> list[dict]:
+    """Keep non-empty human comments created after `since`."""
+    result = []
+    for c in comments:
+        body = (c.get("body") or "").strip()
+        ts = c.get("ts") or ""
+        if not body or BOT_MARKER in body:
+            continue
+        if since and ts <= since:
+            continue
+        result.append(c)
+    return result
+
+
+def format_comments(comments: list[dict]) -> str:
+    lines = []
+    for c in comments:
+        loc = f" on `{c['path']}`" if c.get("path") else ""
+        indented = c["body"].replace("\n", "\n  ")
+        lines.append(f"- @{c['author']}{loc} ({c['ts']}):\n  {indented}")
+    return "\n\n".join(lines)
+
+
+def build_prompt(
+    *,
+    repo: str,
+    issue_number: int,
+    title: str,
+    body: str,
+    issue_comments: list[dict],
+    pr_comments: list[dict],
+    session_id: str = "",
+    template_path: Path | None = None,
+) -> str:
+    fmt_issue = format_comments(issue_comments)
+    fmt_pr = format_comments(pr_comments)
+
+    if session_id:
+        parts = [f"Resuming work on {repo}#{issue_number} ({title})."]
+        if fmt_issue or fmt_pr:
+            parts.append("New feedback since the previous run:")
+            if fmt_issue:
+                parts.append(f"### Issue comments\n{fmt_issue}")
+            if fmt_pr:
+                parts.append(f"### Pull Request comments & reviews\n{fmt_pr}")
+        else:
+            parts.append("The issue was moved back to Ready without new comments. Please continue and complete the implementation.")
+        parts.append(
+            "Reminder:\n"
+            "- If still blocked on a human decision, write your question(s) to `.agent-blocked.md` and stop.\n"
+            "- When finished, write a concise summary of your changes to `.agent-summary.md`.\n"
+            "- Do not run `git push` or open pull requests."
+        )
+        return "\n\n".join(parts) + "\n"
+
+    parts = []
+    if template_path and template_path.is_file():
+        parts.append(template_path.read_text(encoding="utf-8").strip())
+        parts.append("---")
+    parts.append(f"Repository: {repo}\nIssue: #{issue_number}\nTitle: {title}\n\nDescription:\n{body}")
+    if fmt_issue:
+        parts.append(f"### Issue comments\n{fmt_issue}")
+    if fmt_pr:
+        parts.append(f"### Pull Request comments & reviews\n{fmt_pr}")
+    return "\n\n".join(parts) + "\n"
+
+
+def load_state(path: Path) -> dict[str, str]:
+    if not path.is_file():
+        return {"session_id": "", "last_run_at": ""}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return {"session_id": data.get("session_id") or "", "last_run_at": data.get("last_run_at") or ""}
+
+
+def save_state(path: Path, session_id: str, timestamp: str | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ts = timestamp or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    path.write_text(json.dumps({"session_id": session_id, "last_run_at": ts}, indent=2) + "\n", encoding="utf-8")
+
+
+def _load_status_meta(owner: str, project_number: str) -> tuple[str, str, dict[str, str]]:
+    project_id = json.loads(_gh("project", "view", project_number, "--owner", owner, "--format", "json"))["id"]
+    fields = json.loads(_gh("project", "field-list", project_number, "--owner", owner, "--format", "json")).get("fields") or []
+    status_field = next((f for f in fields if f.get("name") == "Status"), None)
+    if not status_field:
+        raise RuntimeError(f"Status field not found in project #{project_number}")
+    options = {o["name"]: o["id"] for o in status_field.get("options") or []}
+    return project_id, status_field["id"], options
+
+
+def _set_status(project_id: str, field_id: str, options: dict[str, str], item_id: str, target: str) -> None:
+    opt_id = options.get(target)
+    if not opt_id:
+        raise RuntimeError(f"Status option '{target}' not found in project")
+    _gh("project", "item-edit", "--id", item_id, "--project-id", project_id, "--field-id", field_id, "--single-select-option-id", opt_id)
+
+
+def _fetch_pr_comments(repo: str, pr_number: int) -> list[dict]:
+    collected: list[dict] = []
+    try:
+        view = json.loads(_gh("pr", "view", str(pr_number), "--repo", repo, "--json", "comments,reviews"))
+    except (subprocess.CalledProcessError, json.JSONDecodeError):
+        view = {}
+    for c in view.get("comments") or []:
+        collected.append({"author": (c.get("author") or {}).get("login") or "unknown", "ts": c.get("createdAt") or "", "body": c.get("body") or ""})
+    for r in view.get("reviews") or []:
+        collected.append({"author": (r.get("author") or {}).get("login") or "unknown", "ts": r.get("submittedAt") or "", "body": r.get("body") or ""})
+    try:
+        inline = json.loads(_gh("api", f"repos/{repo}/pulls/{pr_number}/comments"))
+    except (subprocess.CalledProcessError, json.JSONDecodeError):
+        inline = []
+    for ic in inline:
+        collected.append({"author": (ic.get("user") or {}).get("login") or "unknown", "ts": ic.get("created_at") or "", "body": ic.get("body") or "", "path": ic.get("path") or ""})
+    return collected
+
+
+def run_issue(repo: str, issue_number: int, item_id: str) -> str:
+    env = load_env()
+    owner = env["PROJECT_OWNER"]
+    project_number = env["PROJECT_NUMBER"]
+    in_progress = env.get("IN_PROGRESS_STATUS") or "In progress"
+    in_review = env.get("IN_REVIEW_STATUS") or "In review"
+    blocked_status = env.get("BLOCKED_STATUS") or "Blocked"
+    failed_status = env.get("FAILED_STATUS") or "Failed"
+    work_dir = Path(env.get("WORK_DIR") or (Path.home() / "agent-work")).expanduser()
+    harness = env.get("HARNESS") or "agy"
+    timeout_sec = int(env.get("TIMEOUT_SECONDS") or "1800")
+    cleanup_wt = (env.get("CLEANUP_WORKTREE") or "true").lower() == "true"
+    template = Path(env["PROMPT_TEMPLATE"]).expanduser() if env.get("PROMPT_TEMPLATE") else REPO_ROOT / "prompts" / "issue-default.md"
+
+    harness_script = SCRIPT_DIR / "harnesses" / f"{harness}.py"
+    if not harness_script.is_file():
+        raise RuntimeError(f"Harness not found: {harness_script}")
+
+    slug = repo.replace("/", "-")
+    base_repo = work_dir / "repos" / repo
+    worktree = work_dir / "runs" / f"{slug}-issue-{issue_number}"
+    branch = f"agent/issue-{issue_number}"
+    state_path = work_dir / "state" / f"{slug}-issue-{issue_number}.json"
+
+    step = "init"
+    locked = False
+    keep_wt = False
+    meta: tuple[str, str, dict[str, str]] | None = None
+    session_id = ""
+    tmp_files: list[Path] = []
+
+    try:
+        step = "load-project-metadata"
+        meta = _load_status_meta(owner, project_number)
+
+        step = "set-in-progress"
+        print(f"[run] Moving {repo}#{issue_number} to '{in_progress}'")
+        _set_status(*meta, item_id, in_progress)
+        locked = True
+
+        step = "fetch-issue"
+        issue_data = json.loads(_gh("issue", "view", str(issue_number), "--repo", repo, "--json", "title,body,comments"))
+        title = issue_data.get("title") or ""
+        body = issue_data.get("body") or ""
+        raw_issue_comments = [
+            {"author": (c.get("author") or {}).get("login") or "unknown", "ts": c.get("createdAt") or "", "body": c.get("body") or ""}
+            for c in issue_data.get("comments") or []
+        ]
+
+        step = "prepare-worktree"
+        base_repo.parent.mkdir(parents=True, exist_ok=True)
+        worktree.parent.mkdir(parents=True, exist_ok=True)
+        if not (base_repo / ".git").is_dir():
+            _gh("repo", "clone", repo, str(base_repo), "--", "--quiet")
+        else:
+            _git(base_repo, "fetch", "origin", "--prune", "--quiet")
+
+        head_ref = _git(base_repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", check=False)
+        default_branch = head_ref.stdout.strip().removeprefix("origin/") if head_ref.returncode == 0 and head_ref.stdout.strip() else "main"
+
+        state = load_state(state_path)
+        local_wt = (worktree / ".git").exists()
+        remote_br = _git(base_repo, "show-ref", "--verify", "--quiet", f"refs/remotes/origin/{branch}", check=False).returncode == 0
+
+        # Reset session if both remote branch and local worktree are gone
+        if not local_wt and not remote_br:
+            state = {"session_id": "", "last_run_at": ""}
+        session_id = state["session_id"]
+
+        if local_wt:
+            print(f"[run] Reusing existing worktree for '{branch}'")
+        else:
+            _git(base_repo, "worktree", "prune")
+            base_ref = f"origin/{branch}" if remote_br else f"origin/{default_branch}"
+            if remote_br:
+                print(f"[run] Continuing existing branch '{branch}'")
+            _git(base_repo, "worktree", "add", "-B", branch, str(worktree), base_ref, "--quiet")
+
+        start_head = _git(worktree, "rev-parse", "HEAD").stdout.strip()
+
+        step = "collect-feedback"
+        prs = json.loads(_gh("pr", "list", "--repo", repo, "--head", branch, "--state", "open", "--json", "number,url"))
+        open_pr = prs[0] if prs else None
+        issue_comments = filter_comments(raw_issue_comments, since=state["last_run_at"])
+        pr_comments = filter_comments(_fetch_pr_comments(repo, int(open_pr["number"])), since=state["last_run_at"]) if open_pr else []
+
+        step = "run-harness"
+        if session_id:
+            print(f"[run] Resuming session '{session_id}' for {repo}#{issue_number}")
+
+        prompt_text = build_prompt(
+            repo=repo,
+            issue_number=issue_number,
+            title=title,
+            body=body,
+            issue_comments=issue_comments,
+            pr_comments=pr_comments,
+            session_id=session_id,
+            template_path=template,
+        )
+        prompt_file = Path(tempfile.mkstemp()[1])
+        session_out = Path(tempfile.mkstemp()[1])
+        response_out = Path(tempfile.mkstemp()[1])
+        tmp_files.extend([prompt_file, session_out, response_out])
+        prompt_file.write_text(prompt_text, encoding="utf-8")
+
+        blocked_file = worktree / ".agent-blocked.md"
+        summary_file = worktree / ".agent-summary.md"
+        blocked_file.unlink(missing_ok=True)
+        summary_file.unlink(missing_ok=True)
+
+        run_env = os.environ.copy()
+        run_env.update(env)
+        run_env.update({"SESSION_ID": session_id, "SESSION_OUT_FILE": str(session_out), "RESPONSE_OUT_FILE": str(response_out)})
+
+        print(f"[run] Running harness '{harness}' for {repo}#{issue_number} (timeout: {timeout_sec}s)")
+        proc = _run([sys.executable, str(harness_script), str(worktree), str(prompt_file)], check=False, env=run_env, timeout=timeout_sec)
+
+        new_sid = session_out.read_text(encoding="utf-8").strip()
+        if new_sid:
+            session_id = new_sid
+        if proc.returncode != 0:
+            err = RuntimeError(f"Harness exited with code {proc.returncode}")
+            err.log_output = (proc.stdout or "") + (proc.stderr or "")  # type: ignore[attr-defined]
+            raise err
+
+        # Handle Blocked signal from harness
+        if blocked_file.is_file() and blocked_file.read_text(encoding="utf-8").strip():
+            step = "handle-blocked"
+            msg = blocked_file.read_text(encoding="utf-8").strip()
+            blocked_file.unlink(missing_ok=True)
+            summary_file.unlink(missing_ok=True)
+            _gh("issue", "comment", str(issue_number), "--repo", repo, "--body", f"{BOT_MARKER}\n**Agent blocked — input needed:**\n\n{msg}")
+            _set_status(*meta, item_id, blocked_status)
+            save_state(state_path, session_id)
+            keep_wt = True
+            print(f"[run] Blocked: posted question to {repo}#{issue_number} and moved to '{blocked_status}'")
+            return "blocked"
+
+        summary = (
+            summary_file.read_text(encoding="utf-8").strip()
+            if summary_file.is_file() and summary_file.read_text(encoding="utf-8").strip()
+            else response_out.read_text(encoding="utf-8").strip()
+        )
+        blocked_file.unlink(missing_ok=True)
+        summary_file.unlink(missing_ok=True)
+
+        step = "commit-changes"
+        if _git(worktree, "status", "--porcelain").stdout.strip():
+            _git(worktree, "add", "-A")
+            _git(worktree, "commit", "-m", f"Implement #{issue_number}: {title}", "--quiet")
+        if int(_git(worktree, "rev-list", "--count", f"{start_head}..HEAD").stdout.strip() or "0") == 0:
+            raise RuntimeError("Harness produced no changes")
+
+        step = "push-and-pr"
+        print(f"[run] Pushing branch '{branch}'")
+        _git(worktree, "push", "-u", "origin", branch, "--quiet")
+
+        if open_pr:
+            pr_url = open_pr["url"]
+            print(f"[run] Updated existing open PR ({pr_url})")
+            if summary:
+                _gh("pr", "comment", str(open_pr["number"]), "--repo", repo, "--body", f"{BOT_MARKER}\n**Agent update summary:**\n\n{summary}")
+        else:
+            pr_body = f"{summary}\n\nCloses #{issue_number}" if summary else f"Closes #{issue_number}"
+            pr_url = _gh("pr", "create", "--repo", repo, "--head", branch, "--base", default_branch, "--draft", "--title", title, "--body", pr_body).strip()
+
+        step = "set-in-review"
+        save_state(state_path, session_id)
+        _set_status(*meta, item_id, in_review)
+        print(f"[run] Done: Draft PR ready ({pr_url}) and moved to '{in_review}'")
+        return "in_review"
+
+    except Exception as exc:  # noqa: BLE001
+        print(f"[run] Failed at step '{step}': {exc}", file=sys.stderr)
+        if session_id:
+            try:
+                save_state(state_path, session_id)
+            except Exception:  # noqa: BLE001
+                pass
+        if locked and meta:
+            log_tail = "\n".join((getattr(exc, "log_output", "") or "").splitlines()[-20:]).strip()
+            msg = f"{BOT_MARKER}\nAgent run failed during step `{step}`: {exc}"
+            if log_tail:
+                msg += f"\n\n```\n{log_tail}\n```"
+            try:
+                _gh("issue", "comment", str(issue_number), "--repo", repo, "--body", msg)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                _set_status(*meta, item_id, failed_status)
+            except Exception:  # noqa: BLE001
+                pass
+        raise
+    finally:
+        for f in tmp_files:
+            f.unlink(missing_ok=True)
+        if cleanup_wt and not keep_wt and worktree.exists() and (base_repo / ".git").is_dir():
+            _git(base_repo, "worktree", "remove", "--force", str(worktree), check=False)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = argv if argv is not None else sys.argv[1:]
+    if len(args) != 3:
+        print("Usage: run_issue.py <owner/repo> <issue_number> <project_item_id>", file=sys.stderr)
+        return 1
+    try:
+        run_issue(args[0], int(args[1]), args[2])
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
