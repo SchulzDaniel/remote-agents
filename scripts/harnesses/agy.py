@@ -31,7 +31,7 @@ def main() -> int:
         print("Error: agy is not authenticated (run 'agy login --no-browser')", file=sys.stderr)
         return 1
 
-    cmd = ["agy", "-p", prompt_file.read_text(encoding="utf-8"), "--output-format", "json", "--mode", "auto"]
+    cmd = ["agy", "-p", prompt_file.read_text(encoding="utf-8"), "--output-format", "json", "--dangerously-skip-permissions"]
     if env.get("SESSION_ID"):
         cmd += ["--resume", env["SESSION_ID"]]
     if env.get("AGY_MODEL"):

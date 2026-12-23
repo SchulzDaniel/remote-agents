@@ -32,7 +32,7 @@ flowchart LR
 - **Orchestrator container (`docker/orchestrator.Dockerfile`):** Lightweight Python + `git` + `gh` + `docker` CLI. Holds the GitHub token and `/var/run/docker.sock`, polls the Project board (`poll_issues.py --watch`), manages worktrees/branches/PRs, and never executes target-repo code.
 - **Disposable Worker container (`docker/worker.Dockerfile`):** Spawned per ticket via `docker run --rm` with only the shared work volume (`remote-agents-work:/work`), the persistent `agy` auth volume (`remote-agents-agy-auth:/root/.gemini`), and harness-specific env vars. Has **no** `docker.sock` and **no** `GH_TOKEN`.
 - **Harnesses (`scripts/harnesses/`):**
-  - `agy.py`: Antigravity CLI (`agy`) adapter (`-p --output-format json --mode auto`) supporting `--resume`, `AGY_MODEL`, and `AGY_EFFORT`.
+  - `agy.py`: Antigravity CLI (`agy`) adapter (`-p --output-format json --dangerously-skip-permissions` inside the isolated worker container) supporting `--resume`, `AGY_MODEL`, and `AGY_EFFORT`.
 - **Prompts (`config/prompts/`):**
   - `issue.md` (created from `issue.md.example`, gitignored): Harness-independent workflow instructions. Repository-specific rules belong in `AGENTS.md` / `GEMINI.md` inside each target repository.
 
