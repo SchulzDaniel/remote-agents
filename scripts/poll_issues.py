@@ -38,7 +38,7 @@ def select_candidates(items: list[dict[str, Any]], env: dict[str, str]) -> list[
     allowed = set(env.get("GITHUB_REPOS", "").split())
     limit = int(env.get("MAX_ISSUES_PER_RUN") or "1")
 
-    candidates = []
+    candidates: list[dict[str, Any]] = []
     for item in items:
         content = item.get("content") or {}
         if content.get("type") != "Issue":
@@ -72,7 +72,7 @@ def main() -> int:
         print("Error: PROJECT_OWNER and PROJECT_NUMBER must be set", file=sys.stderr)
         return 1
 
-    if not shutil.which("gh") or subprocess.run(["gh", "auth", "status"], capture_output=True).returncode != 0:
+    if not shutil.which("gh") or subprocess.run(["gh", "auth", "status"], check=False, capture_output=True).returncode != 0:
         print("Error: gh is not installed or not authenticated", file=sys.stderr)
         return 1
 

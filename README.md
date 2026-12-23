@@ -2,7 +2,7 @@
 
 [![Tests](https://github.com/SchulzDaniel/remote-agents/actions/workflows/test.yml/badge.svg)](https://github.com/SchulzDaniel/remote-agents/actions/workflows/test.yml)
 [![Linting](https://github.com/SchulzDaniel/remote-agents/actions/workflows/linting.yml/badge.svg)](https://github.com/SchulzDaniel/remote-agents/actions/workflows/linting.yml)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 
 Modular scripts and configuration for running autonomous coding agents triggered by a GitHub Project board.
 
@@ -53,7 +53,7 @@ flowchart LR
 ## Requirements
 
 ### Runtime
-- **Python 3.10+** (standard library only, no third-party packages required)
+- **Python 3.11+** (standard library only, no third-party packages required)
 - **GitHub CLI (`gh`)** authenticated with `project` scope:
   ```bash
   gh auth login
@@ -77,7 +77,7 @@ flowchart LR
   ```bash
   pip install ruff mypy
   ruff check .
-  MYPYPATH=scripts mypy scripts tests
+  MYPYPATH=scripts mypy --explicit-package-bases scripts tests
   ```
 
 ## GitHub Project Setup

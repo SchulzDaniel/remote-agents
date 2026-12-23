@@ -8,7 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +16,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
-from poll_issues import load_env  # noqa: E402
+from poll_issues import load_env
 
 BOT_MARKER = "<!-- remote-agents -->"
 
@@ -115,7 +115,7 @@ def load_state(path: Path) -> dict[str, str]:
 
 def save_state(path: Path, session_id: str, timestamp: str | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    ts = timestamp or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ts = timestamp or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     path.write_text(json.dumps({"session_id": session_id, "last_run_at": ts}, indent=2) + "\n", encoding="utf-8")
 
 
@@ -329,13 +329,13 @@ def run_issue(repo: str, issue_number: int, item_id: str) -> str:
         print(f"[run] Done: Draft PR ready ({pr_url}) and moved to '{in_review}'")
         return "in_review"
 
-    except Exception as exc:
+    except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         print(f"[run] Failed at step '{step}': {exc}", file=sys.stderr)
         if session_id:
             try:
                 save_state(state_path, session_id)
-            except Exception:
-                pass
+            except OSError as save_err:
+                print(f"[run] Warning: failed to save state: {save_err}", file=sys.stderr)
         if locked and meta:
             log_output = exc.log_output if isinstance(exc, HarnessError) else ""
             log_tail = "\n".join(log_output.splitlines()[-20:]).strip()
@@ -344,12 +344,12 @@ def run_issue(repo: str, issue_number: int, item_id: str) -> str:
                 msg += f"\n\n```\n{log_tail}\n```"
             try:
                 _gh("issue", "comment", str(issue_number), "--repo", repo, "--body", msg)
-            except Exception:
-                pass
+            except subprocess.SubprocessError as comment_err:
+                print(f"[run] Warning: failed to post error comment: {comment_err}", file=sys.stderr)
             try:
                 _set_status(*meta, item_id, failed_status)
-            except Exception:
-                pass
+            except (RuntimeError, subprocess.SubprocessError) as status_err:
+                print(f"[run] Warning: failed to set Failed status: {status_err}", file=sys.stderr)
         raise
     finally:
         for f in tmp_files:
@@ -366,7 +366,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         run_issue(args[0], int(args[1]), args[2])
         return 0
-    except Exception as exc:
+    except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 

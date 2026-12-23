@@ -19,4 +19,4 @@ jobs:
       - name: Run mypy
         env:
           MYPYPATH: scripts
-        run: mypy scripts tests
+        run: mypy --explicit-package-bases scripts tests

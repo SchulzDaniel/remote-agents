@@ -27,7 +27,7 @@ def main() -> int:
     env = os.environ.copy()
     env.setdefault("SSH_CONNECTION", "1")
 
-    if subprocess.run(["agy", "login", "--status"], env=env, stdout=subprocess.DEVNULL).returncode != 0:
+    if subprocess.run(["agy", "login", "--status"], check=False, env=env, stdout=subprocess.DEVNULL).returncode != 0:
         print("Error: agy is not authenticated (run 'agy login --no-browser')", file=sys.stderr)
         return 1
 
@@ -39,7 +39,7 @@ def main() -> int:
     if env.get("AGY_EFFORT"):
         cmd += ["--effort", env["AGY_EFFORT"]]
 
-    proc = subprocess.run(cmd, cwd=workdir, env=env, capture_output=True, text=True)
+    proc = subprocess.run(cmd, check=False, cwd=workdir, env=env, capture_output=True, text=True)
     if proc.stderr:
         print(proc.stderr, file=sys.stderr, end="")
     if proc.returncode != 0:

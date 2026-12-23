@@ -6,11 +6,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
-from poll_issues import load_env, select_candidates  # noqa: E402
-from run_issue import BOT_MARKER, build_prompt, filter_comments, load_state, save_state  # noqa: E402
+from poll_issues import load_env, select_candidates
+from run_issue import BOT_MARKER, build_prompt, filter_comments, load_state, save_state
 
 
 class TestWorkflow(unittest.TestCase):
@@ -24,7 +25,7 @@ class TestWorkflow(unittest.TestCase):
             self.assertEqual(env["DRY_RUN"], "false")
 
     def test_select_candidates_filters_and_prioritizes(self) -> None:
-        items = [
+        items: list[dict[str, Any]] = [
             {"id": "1", "status": "Backlog", "priority": "Priority", "content": {"type": "Issue", "repository": "owner/demo", "number": 1, "title": "A", "url": "https://example.com/1"}},
             {"id": "2", "status": "Ready", "priority": "Priority", "content": {"type": "Issue", "repository": "owner/other", "number": 2, "title": "B", "url": "https://example.com/2"}},
             {"id": "3", "status": "Ready", "priority": "", "content": {"type": "Issue", "repository": "owner/demo", "number": 3, "title": "C", "url": "https://example.com/3"}},
@@ -35,7 +36,7 @@ class TestWorkflow(unittest.TestCase):
         self.assertEqual([c["number"] for c in selected], [4, 3])
 
     def test_filter_comments_ignores_bot_and_old_entries(self) -> None:
-        comments = [
+        comments: list[dict[str, Any]] = [
             {"author": "alice", "ts": "2026-01-01T10:00:00Z", "body": "Old"},
             {"author": "bot", "ts": "2026-01-01T12:05:00Z", "body": f"{BOT_MARKER}\nAuto message"},
             {"author": "alice", "ts": "2026-01-01T12:10:00Z", "body": "Please fix X"},
