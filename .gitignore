@@ -1,0 +1,5 @@
+config/*.env
+config/harnesses/*.env
+config/prompts/*.md
+__pycache__/
+*.pyc
