@@ -4,7 +4,7 @@
 [![Linting](https://github.com/SchulzDaniel/remote-agents/actions/workflows/linting.yml/badge.svg)](https://github.com/SchulzDaniel/remote-agents/actions/workflows/linting.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 
-Modular scripts and configuration for running autonomous coding agents triggered by a GitHub Project board.
+Autonomous coding agents triggered by a GitHub Project board, deployed with Docker using an orchestrator + disposable sibling-worker architecture.
 
 ## Workflow
 
@@ -22,56 +22,41 @@ flowchart LR
 ```
 
 - **Pickup:** Move an issue to `Ready` (optional `Priority` field moves it to the front of the queue).
-- **Execution:** `run_issue.py` locks the item in `In progress`, prepares an isolated `git worktree` on branch `agent/issue-<number>`, and runs the configured harness with a timeout.
-- **Blocked / Questions:** If the agent writes `.agent-blocked.md`, the wrapper posts the question to the issue, moves the item to `Blocked`, and preserves the session and worktree for resuming.
-- **Draft PR & Summary:** On completion, the wrapper commits, pushes, opens (or updates) a Draft PR including the agent's summary (`.agent-summary.md`), and moves the item to `In review`.
+- **Execution:** The orchestrator locks the item in `In progress`, prepares an isolated `git worktree` on branch `agent/issue-<number>`, and spawns a disposable sibling worker container (`docker run --rm`) to run the harness.
+- **Blocked / Questions:** If the agent writes `.agent-blocked.md`, the orchestrator posts the question to the issue, moves the item to `Blocked`, and preserves the session and worktree for resuming.
+- **Draft PR & Summary:** On completion, the orchestrator commits, pushes, opens (or updates) a Draft PR including the agent's summary (`.agent-summary.md`), cleans up the worktree, and moves the item to `In review`.
 - **Resume & Review Loop:** Moving an issue from `Blocked`, `Failed`, or `In review` back to `Ready` collects new human comments from both the **Issue** and any open **PR** (including inline code review comments) and resumes the saved agent session (`--resume`). Closing the PR and deleting the remote branch triggers a clean restart.
 
-## Components
+## Architecture
 
-### Trigger (`scripts/poll_issues.py`)
+- **Orchestrator container (`docker/orchestrator.Dockerfile`):** Lightweight Python + `git` + `gh` + `docker` CLI. Holds the GitHub token and `/var/run/docker.sock`, polls the Project board (`poll_issues.py --watch`), manages worktrees/branches/PRs, and never executes target-repo code.
+- **Disposable Worker container (`docker/worker.Dockerfile`):** Spawned per ticket via `docker run --rm` with only the shared work volume (`remote-agents-work:/work`), the persistent `agy` auth volume (`remote-agents-agy-auth:/root/.gemini`), and harness-specific env vars. Has **no** `docker.sock` and **no** `GH_TOKEN`.
+- **Harnesses (`scripts/harnesses/`):**
+  - `agy.py`: Antigravity CLI (`agy`) adapter (`-p --output-format json --mode auto`) supporting `--resume`, `AGY_MODEL`, and `AGY_EFFORT`.
+- **Prompts (`config/prompts/`):**
+  - `issue.md` (created from `issue.md.example`, gitignored): Harness-independent workflow instructions. Repository-specific rules belong in `AGENTS.md` / `GEMINI.md` inside each target repository.
 
-- Polls a GitHub Project (v2) board for open **Issue** items with status `Ready` (optionally filtered by `GITHUB_REPOS`).
-- Prioritizes items where `Priority` is set to `Priority`, then sorts by issue number ascending.
-- Dispatches up to `MAX_ISSUES_PER_RUN` items to `scripts/run_issue.py` (or logs only when `DRY_RUN="true"`).
+### Volumes & Mounts
 
-### Wrapper (`scripts/run_issue.py`)
+No extra host directories are created outside the repository; runtime data is stored in Docker-managed named volumes:
 
-- Manages GitHub Project status transitions (`In progress`, `In review`, `Blocked`, `Failed`).
-- Maintains one base clone per repository (`$WORK_DIR/repos/<owner>/<repo>`) and an isolated `git worktree` per run (`$WORK_DIR/runs/...`).
-- Persists harness session IDs and last-run timestamps in `$WORK_DIR/state/` for `--resume` across `Blocked`, `Failed`, and PR review iterations.
-- Collects new human comments from both the issue and the open PR (ignoring bot comments marked with `<!-- remote-agents -->`).
+| Mount / Volume | Source → Container Path | Accessible By | Purpose |
+| --- | --- | --- | --- |
+| Config | `./config` → `/app/config:ro` | Orchestrator only (read-only) | `github.env`, `runtime.env`, `harnesses/*.env`, `prompts/issue.md` |
+| Docker socket | `/var/run/docker.sock` | Orchestrator only | Spawns and cleans up disposable sibling workers |
+| `remote-agents-work` | Named volume → `/work` | Orchestrator + Worker | Base clones (`/work/repos`), temporary worktrees (`/work/runs`), session state (`/work/state`), and per-run temp files (`/work/tmp`) |
+| `remote-agents-agy-auth` | Named volume → `/root/.gemini` | Worker only | Persistent `agy` OAuth login and conversations for `--resume` |
 
-### Harnesses (`scripts/harnesses/`)
-
-- `agy.py`: Antigravity CLI (`agy`) adapter running non-interactively (`-p --output-format json --sandbox --mode auto`), supporting `--resume`, `AGY_MODEL`, and `AGY_EFFORT`.
-
-### Prompts (`prompts/`)
-
-- `issue-default.md`: Harness-independent workflow instructions (including `.agent-summary.md` and `.agent-blocked.md` conventions). Repository-specific rules belong in `AGENTS.md` / `GEMINI.md` inside each target repository.
+Use `docker compose down` to stop while keeping login and state, or `docker compose down -v` for a full reset.
 
 ## Requirements
 
 ### Runtime
-- **Python 3.11+** (standard library only, no third-party packages required)
-- **`gh`** (GitHub CLI) authenticated with `project` scope (or `GH_TOKEN` in `config/github.env`):
-  ```bash
-  gh auth login
-  gh auth refresh -s project
-  ```
-- **Git** with commit identity configured:
-  ```bash
-  git config --global user.name "Your Name"
-  git config --global user.email "you@example.com"
-  ```
-- **Antigravity CLI (`agy`)** for `HARNESS="agy"`:
-  ```bash
-  curl -fsSL https://antigravity.google/cli/install.sh | bash
-  agy login --no-browser
-  agy login --status
-  ```
+- **Docker** with **Docker Compose v2** (`docker compose`)
+- **GitHub Personal Access Token** (`GH_TOKEN` in `config/github.env`; for user-owned projects via Classic PAT, enable `repo`, `project`, and `read:org` scopes)
 
 ### Development / CI (optional)
+- **Python 3.11+** (standard library only, no third-party runtime packages)
 - `ruff` and `mypy` for local linting and type checking:
   ```bash
   pip install ruff mypy
@@ -90,40 +75,42 @@ Note: Disable conflicting built-in GitHub Project workflows that overwrite `Stat
 
 ## Configuration
 
-Configuration is split into three files under `config/` (all `*.env` files are gitignored):
+All configuration and prompt templates live under `config/` (local `*.env` and `config/prompts/*.md` files are gitignored):
 
 ```bash
 cp config/github.env.example config/github.env
 cp config/runtime.env.example config/runtime.env
 cp config/harnesses/agy.env.example config/harnesses/agy.env
+cp config/prompts/issue.md.example config/prompts/issue.md
 ```
 
-- **`config/github.env`**: `GH_TOKEN` (optional), `PROJECT_OWNER`, `PROJECT_NUMBER`, `GITHUB_REPOS`, and Project status/priority names (`READY_STATUS`, `IN_PROGRESS_STATUS`, `IN_REVIEW_STATUS`, `BLOCKED_STATUS`, `FAILED_STATUS`, `PRIORITY_VALUE`).
-- **`config/runtime.env`**: `POLL_INTERVAL_SECONDS` (default: `120`), `MAX_ISSUES_PER_RUN`, `DRY_RUN`, `WORK_DIR`, `HARNESS` (default: `agy`), `TIMEOUT_SECONDS`, `CLEANUP_WORKTREE`, `PROMPT_TEMPLATE`.
-- **`config/harnesses/<harness>.env`**: Harness-specific settings passed only to the harness adapter (e.g., `AGY_MODEL`, `AGY_EFFORT` in `config/harnesses/agy.env`).
+- **`config/github.env`**: `GH_TOKEN`, `GIT_USER_NAME`, `GIT_USER_EMAIL`, `PROJECT_OWNER`, `PROJECT_NUMBER`, `GITHUB_REPOS`.
+- **`config/runtime.env`**: `POLL_INTERVAL_SECONDS` (default: `120`), `MAX_ISSUES_PER_RUN`, `DRY_RUN`, `HARNESS` (default: `agy`), `WORKER_IMAGE` (default: `remote-agents-worker:latest`), `TIMEOUT_SECONDS`.
+- **`config/harnesses/<harness>.env`**: Harness-specific settings passed only to the worker container (e.g., `AGY_MODEL`, `AGY_EFFORT` in `config/harnesses/agy.env`).
+- **`config/prompts/issue.md`**: Customizable workflow prompt prepended to every new issue run (falls back to `config/prompts/issue.md.example` if omitted).
 
-## Usage
+## Quickstart (Docker)
 
-Run a single poll:
+1. Build both images (orchestrator + worker):
+   ```bash
+   docker compose --profile worker build
+   ```
+2. Sign in to `agy` once (stored in the persistent `remote-agents-agy-auth` volume):
+   ```bash
+   docker compose run --rm worker agy login --no-browser
+   ```
+3. Start the orchestrator in the background:
+   ```bash
+   docker compose up -d
+   ```
+4. Follow logs:
+   ```bash
+   docker compose logs -f orchestrator
+   ```
 
-```bash
-./scripts/poll_issues.py
-```
+## Tests
 
-Run continuously in watch mode (polls every `POLL_INTERVAL_SECONDS` after each completed cycle):
-
-```bash
-./scripts/poll_issues.py --watch
-./scripts/poll_issues.py --watch --interval 60
-```
-
-To use an alternate config directory:
-
-```bash
-CONFIG_DIR=/path/to/config ./scripts/poll_issues.py --watch
-```
-
-Run the unit tests:
+Run the unit tests locally:
 
 ```bash
 python3 -m unittest discover -s tests -v

@@ -11,7 +11,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 from poll_issues import load_config, load_env, load_harness_env, select_candidates
-from run_issue import BOT_MARKER, build_prompt, filter_comments, load_state, save_state
+from run_issue import BOT_MARKER, build_prompt, build_worker_cmd, filter_comments, load_state, save_state
 
 
 class TestWorkflow(unittest.TestCase):
@@ -48,7 +48,7 @@ class TestWorkflow(unittest.TestCase):
             {"id": "3", "status": "Ready", "priority": "", "content": {"type": "Issue", "repository": "owner/demo", "number": 3, "title": "C", "url": "https://example.com/3"}},
             {"id": "4", "status": "Ready", "priority": "Priority", "content": {"type": "Issue", "repository": "owner/demo", "number": 4, "title": "D", "url": "https://example.com/4"}},
         ]
-        env = {"GITHUB_REPOS": "owner/demo", "READY_STATUS": "Ready", "PRIORITY_VALUE": "Priority", "MAX_ISSUES_PER_RUN": "2"}
+        env = {"GITHUB_REPOS": "owner/demo", "MAX_ISSUES_PER_RUN": "2"}
         selected = select_candidates(items, env)
         self.assertEqual([c["number"] for c in selected], [4, 3])
 
@@ -94,6 +94,28 @@ class TestWorkflow(unittest.TestCase):
             self.assertEqual(load_state(p), {"session_id": "", "last_run_at": ""})
             save_state(p, "conv-99", timestamp="2026-01-01T12:00:00Z")
             self.assertEqual(load_state(p), {"session_id": "conv-99", "last_run_at": "2026-01-01T12:00:00Z"})
+
+    def test_build_worker_cmd_mounts_volumes_and_harness_env(self) -> None:
+        cmd = build_worker_cmd(
+            container_name="remote-agent-owner-demo-1-42",
+            worker_image="remote-agents-worker:latest",
+            work_volume="remote-agents-work",
+            work_dir=Path("/work"),
+            agy_auth_volume="remote-agents-agy-auth",
+            worktree=Path("/work/runs/owner-demo-issue-1"),
+            harness="agy",
+            prompt_file=Path("/work/tmp/prompt-1"),
+            session_id="conv-1",
+            session_out=Path("/work/tmp/session-1"),
+            response_out=Path("/work/tmp/response-1"),
+            harness_env={"AGY_MODEL": "model-x"},
+        )
+        self.assertEqual(cmd[:3], ["docker", "run", "--rm"])
+        self.assertIn("remote-agents-work:/work", cmd)
+        self.assertIn("remote-agents-agy-auth:/root/.gemini", cmd)
+        self.assertIn("AGY_MODEL=model-x", cmd)
+        self.assertIn("SESSION_ID=conv-1", cmd)
+        self.assertEqual(cmd[-3:], ["/app/scripts/harnesses/agy.py", "/work/runs/owner-demo-issue-1", "/work/tmp/prompt-1"])
 
 
 if __name__ == "__main__":

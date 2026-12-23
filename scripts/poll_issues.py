@@ -17,6 +17,8 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_DIR = REPO_ROOT / "config"
+READY_STATUS = "Ready"
+PRIORITY_VALUE = "Priority"
 
 
 def load_env(path: Path) -> dict[str, str]:
@@ -56,8 +58,6 @@ def load_harness_env(harness: str, config_dir: Path | None = None) -> dict[str, 
 
 
 def select_candidates(items: list[dict[str, Any]], env: dict[str, str]) -> list[dict[str, Any]]:
-    ready = env.get("READY_STATUS") or "Ready"
-    prio = env.get("PRIORITY_VALUE") or "Priority"
     allowed = set(env.get("GITHUB_REPOS", "").split())
     limit = int(env.get("MAX_ISSUES_PER_RUN") or "1")
 
@@ -67,7 +67,7 @@ def select_candidates(items: list[dict[str, Any]], env: dict[str, str]) -> list[
         if content.get("type") != "Issue":
             continue
         status = item.get("status") or item.get("Status") or ""
-        if status != ready:
+        if status != READY_STATUS:
             continue
         repo = content.get("repository") or ""
         if allowed and repo not in allowed:
@@ -83,7 +83,7 @@ def select_candidates(items: list[dict[str, Any]], env: dict[str, str]) -> list[
             }
         )
 
-    candidates.sort(key=lambda c: (0 if c["priority"] == prio else 1, c["number"]))
+    candidates.sort(key=lambda c: (0 if c["priority"] == PRIORITY_VALUE else 1, c["number"]))
     return candidates[:limit]
 
 
@@ -101,11 +101,9 @@ def poll_once(env: dict[str, str]) -> int:
         print("Error: gh is not installed or not authenticated", file=sys.stderr)
         return 1
 
-    ready = env.get("READY_STATUS") or "Ready"
-    prio = env.get("PRIORITY_VALUE") or "Priority"
     dry_run = (env.get("DRY_RUN") or "true").lower() == "true"
 
-    print(f"[poll] Checking GitHub Project #{number} (owner: {owner}, status: '{ready}')")
+    print(f"[poll] Checking GitHub Project #{number} (owner: {owner}, status: '{READY_STATUS}')")
     raw = subprocess.check_output(
         ["gh", "project", "item-list", number, "--owner", owner, "--limit", "200", "--format", "json"],
         text=True,
@@ -117,7 +115,7 @@ def poll_once(env: dict[str, str]) -> int:
 
     runner = Path(__file__).resolve().parent / "run_issue.py"
     for item in candidates:
-        tag = " [PRIORITY]" if item["priority"] == prio else ""
+        tag = " [PRIORITY]" if item["priority"] == PRIORITY_VALUE else ""
         print(f"[poll] Selected{tag}: {item['repo']}#{item['number']} - {item['title']} ({item['url']})")
         if dry_run:
             print(f"[poll] DRY_RUN=true, skipping execution for {item['repo']}#{item['number']} (item: {item['id']})")

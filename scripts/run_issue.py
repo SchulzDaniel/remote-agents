@@ -19,6 +19,10 @@ sys.path.insert(0, str(SCRIPT_DIR))
 from poll_issues import load_config, load_harness_env
 
 BOT_MARKER = "<!-- remote-agents -->"
+IN_PROGRESS_STATUS = "In progress"
+IN_REVIEW_STATUS = "In review"
+BLOCKED_STATUS = "Blocked"
+FAILED_STATUS = "Failed"
 
 
 class HarnessError(RuntimeError):
@@ -155,32 +159,86 @@ def _fetch_pr_comments(repo: str, pr_number: int) -> list[dict[str, Any]]:
     return collected
 
 
-def run_issue(repo: str, issue_number: int, item_id: str) -> str:
-    env = load_config()
+def build_worker_cmd(
+    *,
+    container_name: str,
+    worker_image: str,
+    work_volume: str,
+    work_dir: Path,
+    agy_auth_volume: str,
+    worktree: Path,
+    harness: str,
+    prompt_file: Path,
+    session_id: str,
+    session_out: Path,
+    response_out: Path,
+    harness_env: dict[str, str],
+) -> list[str]:
+    """Build the docker run command for a disposable sibling worker container."""
+    cmd = [
+        "docker",
+        "run",
+        "--rm",
+        "--name",
+        container_name,
+        "-v",
+        f"{work_volume}:{work_dir}",
+        "-v",
+        f"{agy_auth_volume}:/root/.gemini",
+        "-w",
+        str(worktree),
+        "-e",
+        f"SESSION_ID={session_id}",
+        "-e",
+        f"SESSION_OUT_FILE={session_out}",
+        "-e",
+        f"RESPONSE_OUT_FILE={response_out}",
+    ]
+    for key, val in harness_env.items():
+        cmd += ["-e", f"{key}={val}"]
+    cmd += [
+        worker_image,
+        "python3",
+        f"/app/scripts/harnesses/{harness}.py",
+        str(worktree),
+        str(prompt_file),
+    ]
+    return cmd
+
+
+def _configure_git_identity(env: dict[str, str]) -> None:
     if env.get("GH_TOKEN"):
         os.environ["GH_TOKEN"] = env["GH_TOKEN"]
+        _run(["gh", "auth", "setup-git"], check=False)
+    if env.get("GIT_USER_NAME"):
+        _run(["git", "config", "--global", "user.name", env["GIT_USER_NAME"]], check=False)
+    if env.get("GIT_USER_EMAIL"):
+        _run(["git", "config", "--global", "user.email", env["GIT_USER_EMAIL"]], check=False)
+
+
+def run_issue(repo: str, issue_number: int, item_id: str) -> str:
+    env = load_config()
+    _configure_git_identity(env)
     owner = env["PROJECT_OWNER"]
     project_number = env["PROJECT_NUMBER"]
-    in_progress = env.get("IN_PROGRESS_STATUS") or "In progress"
-    in_review = env.get("IN_REVIEW_STATUS") or "In review"
-    blocked_status = env.get("BLOCKED_STATUS") or "Blocked"
-    failed_status = env.get("FAILED_STATUS") or "Failed"
-    work_dir = Path(env.get("WORK_DIR") or (Path.home() / "agent-work")).expanduser()
+    work_dir = Path(os.environ.get("WORK_DIR") or env.get("WORK_DIR") or "/work").expanduser()
+    work_volume = os.environ.get("WORK_VOLUME") or "remote-agents-work"
+    agy_auth_volume = os.environ.get("AGY_AUTH_VOLUME") or "remote-agents-agy-auth"
+    worker_image = env.get("WORKER_IMAGE") or "remote-agents-worker:latest"
     harness = env.get("HARNESS") or "agy"
     harness_env = load_harness_env(harness)
     timeout_sec = int(env.get("TIMEOUT_SECONDS") or "1800")
-    cleanup_wt = (env.get("CLEANUP_WORKTREE") or "true").lower() == "true"
-    template = Path(env["PROMPT_TEMPLATE"]).expanduser() if env.get("PROMPT_TEMPLATE") else REPO_ROOT / "prompts" / "issue-default.md"
-
-    harness_script = SCRIPT_DIR / "harnesses" / f"{harness}.py"
-    if not harness_script.is_file():
-        raise RuntimeError(f"Harness not found: {harness_script}")
+    config_dir = Path(os.environ.get("CONFIG_DIR", REPO_ROOT / "config"))
+    template = config_dir / "prompts" / "issue.md"
+    if not template.is_file():
+        template = config_dir / "prompts" / "issue.md.example"
 
     slug = repo.replace("/", "-")
     base_repo = work_dir / "repos" / repo
     worktree = work_dir / "runs" / f"{slug}-issue-{issue_number}"
     branch = f"agent/issue-{issue_number}"
     state_path = work_dir / "state" / f"{slug}-issue-{issue_number}.json"
+    container_name = f"remote-agent-{slug}-{issue_number}-{os.getpid()}"
 
     step = "init"
     locked = False
@@ -194,8 +252,8 @@ def run_issue(repo: str, issue_number: int, item_id: str) -> str:
         meta = _load_status_meta(owner, project_number)
 
         step = "set-in-progress"
-        print(f"[run] Moving {repo}#{issue_number} to '{in_progress}'")
-        _set_status(*meta, item_id, in_progress)
+        print(f"[run] Moving {repo}#{issue_number} to '{IN_PROGRESS_STATUS}'")
+        _set_status(*meta, item_id, IN_PROGRESS_STATUS)
         locked = True
 
         step = "fetch-issue"
@@ -258,9 +316,15 @@ def run_issue(repo: str, issue_number: int, item_id: str) -> str:
             session_id=session_id,
             template_path=template,
         )
-        prompt_file = Path(tempfile.mkstemp()[1])
-        session_out = Path(tempfile.mkstemp()[1])
-        response_out = Path(tempfile.mkstemp()[1])
+        tmp_dir = work_dir / "tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        fd1, p1 = tempfile.mkstemp(dir=tmp_dir, prefix="prompt-")
+        fd2, p2 = tempfile.mkstemp(dir=tmp_dir, prefix="session-")
+        fd3, p3 = tempfile.mkstemp(dir=tmp_dir, prefix="response-")
+        os.close(fd1)
+        os.close(fd2)
+        os.close(fd3)
+        prompt_file, session_out, response_out = Path(p1), Path(p2), Path(p3)
         tmp_files.extend([prompt_file, session_out, response_out])
         prompt_file.write_text(prompt_text, encoding="utf-8")
 
@@ -269,12 +333,27 @@ def run_issue(repo: str, issue_number: int, item_id: str) -> str:
         blocked_file.unlink(missing_ok=True)
         summary_file.unlink(missing_ok=True)
 
-        run_env = os.environ.copy()
-        run_env.update(harness_env)
-        run_env.update({"SESSION_ID": session_id, "SESSION_OUT_FILE": str(session_out), "RESPONSE_OUT_FILE": str(response_out)})
+        docker_cmd = build_worker_cmd(
+            container_name=container_name,
+            worker_image=worker_image,
+            work_volume=work_volume,
+            work_dir=work_dir,
+            agy_auth_volume=agy_auth_volume,
+            worktree=worktree,
+            harness=harness,
+            prompt_file=prompt_file,
+            session_id=session_id,
+            session_out=session_out,
+            response_out=response_out,
+            harness_env=harness_env,
+        )
 
-        print(f"[run] Running harness '{harness}' for {repo}#{issue_number} (timeout: {timeout_sec}s)")
-        proc = _run([sys.executable, str(harness_script), str(worktree), str(prompt_file)], check=False, env=run_env, timeout=timeout_sec)
+        print(f"[run] Running harness '{harness}' in '{worker_image}' for {repo}#{issue_number} (timeout: {timeout_sec}s)")
+        try:
+            proc = _run(docker_cmd, check=False, timeout=timeout_sec)
+        except subprocess.TimeoutExpired:
+            _run(["docker", "rm", "-f", container_name], check=False)
+            raise
 
         new_sid = session_out.read_text(encoding="utf-8").strip()
         if new_sid:
@@ -292,10 +371,10 @@ def run_issue(repo: str, issue_number: int, item_id: str) -> str:
             blocked_file.unlink(missing_ok=True)
             summary_file.unlink(missing_ok=True)
             _gh("issue", "comment", str(issue_number), "--repo", repo, "--body", f"{BOT_MARKER}\n**Agent blocked — input needed:**\n\n{msg}")
-            _set_status(*meta, item_id, blocked_status)
+            _set_status(*meta, item_id, BLOCKED_STATUS)
             save_state(state_path, session_id)
             keep_wt = True
-            print(f"[run] Blocked: posted question to {repo}#{issue_number} and moved to '{blocked_status}'")
+            print(f"[run] Blocked: posted question to {repo}#{issue_number} and moved to '{BLOCKED_STATUS}'")
             return "blocked"
 
         summary = (
@@ -328,8 +407,8 @@ def run_issue(repo: str, issue_number: int, item_id: str) -> str:
 
         step = "set-in-review"
         save_state(state_path, session_id)
-        _set_status(*meta, item_id, in_review)
-        print(f"[run] Done: Draft PR ready ({pr_url}) and moved to '{in_review}'")
+        _set_status(*meta, item_id, IN_REVIEW_STATUS)
+        print(f"[run] Done: Draft PR ready ({pr_url}) and moved to '{IN_REVIEW_STATUS}'")
         return "in_review"
 
     except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as exc:
@@ -350,14 +429,14 @@ def run_issue(repo: str, issue_number: int, item_id: str) -> str:
             except subprocess.SubprocessError as comment_err:
                 print(f"[run] Warning: failed to post error comment: {comment_err}", file=sys.stderr)
             try:
-                _set_status(*meta, item_id, failed_status)
+                _set_status(*meta, item_id, FAILED_STATUS)
             except (RuntimeError, subprocess.SubprocessError) as status_err:
                 print(f"[run] Warning: failed to set Failed status: {status_err}", file=sys.stderr)
         raise
     finally:
         for f in tmp_files:
             f.unlink(missing_ok=True)
-        if cleanup_wt and not keep_wt and worktree.exists() and (base_repo / ".git").is_dir():
+        if not keep_wt and worktree.exists() and (base_repo / ".git").is_dir():
             _git(base_repo, "worktree", "remove", "--force", str(worktree), check=False)
 
 

@@ -1,0 +1,32 @@
+services:
+  orchestrator:
+    build:
+      context: .
+      dockerfile: docker/orchestrator.Dockerfile
+    image: remote-agents-orchestrator:latest
+    restart: unless-stopped
+    environment:
+      CONFIG_DIR: /app/config
+      WORK_DIR: /work
+      WORK_VOLUME: remote-agents-work
+      AGY_AUTH_VOLUME: remote-agents-agy-auth
+    volumes:
+      - ./config:/app/config:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+      - agent-work:/work
+
+  worker:
+    profiles: ["worker"]
+    build:
+      context: .
+      dockerfile: docker/worker.Dockerfile
+    image: remote-agents-worker:latest
+    volumes:
+      - agy-auth:/root/.gemini
+      - agent-work:/work
+
+volumes:
+  agent-work:
+    name: remote-agents-work
+  agy-auth:
+    name: remote-agents-agy-auth
