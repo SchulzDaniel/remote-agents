@@ -15,8 +15,11 @@ if [[ ! -f "$CONFIG_FILE" ]]; then
   exit 1
 fi
 
+# Export config variables so harness adapters can read harness-specific settings
+set -a
 # shellcheck source=/dev/null
 source "$CONFIG_FILE"
+set +a
 
 # Validate required settings and apply defaults
 : "${PROJECT_OWNER:?PROJECT_OWNER must be set in $CONFIG_FILE}"
@@ -28,6 +31,7 @@ WORK_DIR="${WORK_DIR:-$HOME/agent-work}"
 HARNESS="${HARNESS:-mock}"
 TIMEOUT_SECONDS="${TIMEOUT_SECONDS:-1800}"
 CLEANUP_WORKTREE="${CLEANUP_WORKTREE:-true}"
+PROMPT_TEMPLATE="${PROMPT_TEMPLATE:-$REPO_ROOT/prompts/issue-default.md}"
 
 HARNESS_SCRIPT="$SCRIPT_DIR/harnesses/${HARNESS}.sh"
 if [[ ! -x "$HARNESS_SCRIPT" ]]; then
@@ -174,7 +178,12 @@ git -C "$BASE_REPO_DIR" worktree add -B "$branch_name" "$WORKTREE_DIR" "$base_re
 
 # Build prompt file and execute configured harness with timeout
 CURRENT_STEP="run-harness"
-cat >"$PROMPT_FILE" <<EOF
+{
+  if [[ -f "$PROMPT_TEMPLATE" ]]; then
+    cat "$PROMPT_TEMPLATE"
+    printf '\n---\n\n'
+  fi
+  cat <<EOF
 Repository: $REPO
 Issue: #$ISSUE_NUMBER
 Title: $issue_title
@@ -182,6 +191,7 @@ Title: $issue_title
 Description:
 $issue_body
 EOF
+} >"$PROMPT_FILE"
 
 echo "[run] Running harness '$HARNESS' for $REPO#$ISSUE_NUMBER (timeout: ${TIMEOUT_SECONDS}s)"
 timeout "$TIMEOUT_SECONDS" "$HARNESS_SCRIPT" "$WORKTREE_DIR" "$PROMPT_FILE" >"$LOG_FILE" 2>&1
