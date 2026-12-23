@@ -1,31 +1,36 @@
 #!/usr/bin/env python3
-"""Orchestrate a single GitHub issue from pickup to Draft PR, Blocked, or Failed."""
+"""GitHub Project poller and single-issue orchestrator for remote coding agents."""
 
 from __future__ import annotations
 
+import argparse
+from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 import fcntl
 import json
 import os
+from pathlib import Path
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator
-from datetime import UTC, datetime
-from pathlib import Path
+import threading
+from types import FrameType
 from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
-sys.path.insert(0, str(SCRIPT_DIR))
-
-from poll_issues import load_config, load_harness_env
+DEFAULT_CONFIG_DIR = REPO_ROOT / "config"
 
 BOT_MARKER = "<!-- remote-agents -->"
+READY_STATUS = "Ready"
 IN_PROGRESS_STATUS = "In progress"
 IN_REVIEW_STATUS = "In review"
 BLOCKED_STATUS = "Blocked"
 FAILED_STATUS = "Failed"
+PRIORITY_VALUE = "Priority"
 
 
 class HarnessError(RuntimeError):
@@ -34,7 +39,49 @@ class HarnessError(RuntimeError):
         self.log_output = log_output
 
 
-def _run(cmd: list[str], *, check: bool = True, env: dict[str, str] | None = None, timeout: int | None = None) -> subprocess.CompletedProcess[str]:
+def load_env(path: Path) -> dict[str, str]:
+    """Parse a KEY=VALUE .env file without executing shell code."""
+    if not path.is_file():
+        raise FileNotFoundError(f"Config file not found: {path}")
+    values: dict[str, str] = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
+            val = val[1:-1]
+        values[key.strip()] = os.path.expandvars(val)
+    return values
+
+
+def load_config(config_dir: Path | None = None) -> dict[str, str]:
+    """Load github.env and runtime.env from the config directory."""
+    base = config_dir or Path(os.environ.get("CONFIG_DIR", DEFAULT_CONFIG_DIR))
+    merged = load_env(base / "github.env")
+    runtime_path = base / "runtime.env"
+    if runtime_path.is_file():
+        merged.update(load_env(runtime_path))
+    return merged
+
+
+def load_harness_env(harness: str, config_dir: Path | None = None) -> dict[str, str]:
+    """Load optional harness-specific settings from config/harnesses/<harness>.env."""
+    base = config_dir or Path(os.environ.get("CONFIG_DIR", DEFAULT_CONFIG_DIR))
+    harness_path = base / "harnesses" / f"{harness}.env"
+    if not harness_path.is_file():
+        return {}
+    return load_env(harness_path)
+
+
+def _run(
+    cmd: list[str],
+    *,
+    check: bool = True,
+    env: dict[str, str] | None = None,
+    timeout: int | None = None,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, check=check, capture_output=True, text=True, env=env, timeout=timeout)
 
 
@@ -44,6 +91,48 @@ def _gh(*args: str) -> str:
 
 def _git(repo_dir: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     return _run(["git", "-C", str(repo_dir), *args], check=check)
+
+
+@contextmanager
+def _file_lock(lock_path: Path) -> Iterator[None]:
+    """Serialize concurrent access to shared git state across parallel workers."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("w", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def select_candidates(items: list[dict[str, Any]], env: dict[str, str]) -> list[dict[str, Any]]:
+    allowed = set(env.get("GITHUB_REPOS", "").split())
+    limit = int(env.get("MAX_ISSUES_PER_RUN") or "1")
+
+    candidates: list[dict[str, Any]] = []
+    for item in items:
+        content = item.get("content") or {}
+        if content.get("type") != "Issue":
+            continue
+        status = item.get("status") or item.get("Status") or ""
+        if status != READY_STATUS:
+            continue
+        repo = content.get("repository") or ""
+        if allowed and repo not in allowed:
+            continue
+        candidates.append(
+            {
+                "id": item.get("id") or "",
+                "repo": repo,
+                "number": int(content["number"]),
+                "title": content.get("title") or "",
+                "url": content.get("url") or "",
+                "priority": item.get("priority") or item.get("Priority") or "",
+            }
+        )
+
+    candidates.sort(key=lambda c: (0 if c["priority"] == PRIORITY_VALUE else 1, c["number"]))
+    return candidates[:limit]
 
 
 def filter_comments(comments: list[dict[str, Any]], since: str = "") -> list[dict[str, Any]]:
@@ -92,7 +181,10 @@ def build_prompt(
             if fmt_pr:
                 parts.append(f"### Pull Request comments & reviews\n{fmt_pr}")
         else:
-            parts.append("The issue was moved back to Ready without new comments. Please continue and complete the implementation.")
+            parts.append(
+                "The issue was moved back to Ready without new comments. "
+                "Please continue and complete the implementation."
+            )
         parts.append(
             "Reminder:\n"
             "- If still blocked on a human decision, write your question(s) to `.agent-blocked.md` and stop.\n"
@@ -124,42 +216,6 @@ def save_state(path: Path, session_id: str, timestamp: str | None = None) -> Non
     path.parent.mkdir(parents=True, exist_ok=True)
     ts = timestamp or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     path.write_text(json.dumps({"session_id": session_id, "last_run_at": ts}, indent=2) + "\n", encoding="utf-8")
-
-
-def _load_status_meta(owner: str, project_number: str) -> tuple[str, str, dict[str, str]]:
-    project_id = json.loads(_gh("project", "view", project_number, "--owner", owner, "--format", "json"))["id"]
-    fields = json.loads(_gh("project", "field-list", project_number, "--owner", owner, "--format", "json")).get("fields") or []
-    status_field = next((f for f in fields if f.get("name") == "Status"), None)
-    if not status_field:
-        raise RuntimeError(f"Status field not found in project #{project_number}")
-    options = {o["name"]: o["id"] for o in status_field.get("options") or []}
-    return project_id, status_field["id"], options
-
-
-def _set_status(project_id: str, field_id: str, options: dict[str, str], item_id: str, target: str) -> None:
-    opt_id = options.get(target)
-    if not opt_id:
-        raise RuntimeError(f"Status option '{target}' not found in project")
-    _gh("project", "item-edit", "--id", item_id, "--project-id", project_id, "--field-id", field_id, "--single-select-option-id", opt_id)
-
-
-def _fetch_pr_comments(repo: str, pr_number: int) -> list[dict[str, Any]]:
-    collected: list[dict[str, Any]] = []
-    try:
-        view = json.loads(_gh("pr", "view", str(pr_number), "--repo", repo, "--json", "comments,reviews"))
-    except (subprocess.CalledProcessError, json.JSONDecodeError):
-        view = {}
-    for c in view.get("comments") or []:
-        collected.append({"author": (c.get("author") or {}).get("login") or "unknown", "ts": c.get("createdAt") or "", "body": c.get("body") or ""})
-    for r in view.get("reviews") or []:
-        collected.append({"author": (r.get("author") or {}).get("login") or "unknown", "ts": r.get("submittedAt") or "", "body": r.get("body") or ""})
-    try:
-        inline = json.loads(_gh("api", f"repos/{repo}/pulls/{pr_number}/comments"))
-    except (subprocess.CalledProcessError, json.JSONDecodeError):
-        inline = []
-    for ic in inline:
-        collected.append({"author": (ic.get("user") or {}).get("login") or "unknown", "ts": ic.get("created_at") or "", "body": ic.get("body") or "", "path": ic.get("path") or ""})
-    return collected
 
 
 def build_worker_cmd(
@@ -209,16 +265,40 @@ def build_worker_cmd(
     return cmd
 
 
-@contextmanager
-def _file_lock(lock_path: Path) -> Iterator[None]:
-    """Serialize concurrent access to shared git state across parallel workers."""
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("w", encoding="utf-8") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+def _load_status_meta(owner: str, project_number: str) -> tuple[str, str, dict[str, str]]:
+    project_id = json.loads(_gh("project", "view", project_number, "--owner", owner, "--format", "json"))["id"]
+    fields = json.loads(_gh("project", "field-list", project_number, "--owner", owner, "--format", "json")).get("fields") or []
+    status_field = next((f for f in fields if f.get("name") == "Status"), None)
+    if not status_field:
+        raise RuntimeError(f"Status field not found in project #{project_number}")
+    options = {o["name"]: o["id"] for o in status_field.get("options") or []}
+    return project_id, status_field["id"], options
+
+
+def _set_status(project_id: str, field_id: str, options: dict[str, str], item_id: str, target: str) -> None:
+    opt_id = options.get(target)
+    if not opt_id:
+        raise RuntimeError(f"Status option '{target}' not found in project")
+    _gh("project", "item-edit", "--id", item_id, "--project-id", project_id, "--field-id", field_id, "--single-select-option-id", opt_id)
+
+
+def _fetch_pr_comments(repo: str, pr_number: int) -> list[dict[str, Any]]:
+    collected: list[dict[str, Any]] = []
+    try:
+        view = json.loads(_gh("pr", "view", str(pr_number), "--repo", repo, "--json", "comments,reviews"))
+    except (subprocess.CalledProcessError, json.JSONDecodeError):
+        view = {}
+    for c in view.get("comments") or []:
+        collected.append({"author": (c.get("author") or {}).get("login") or "unknown", "ts": c.get("createdAt") or "", "body": c.get("body") or ""})
+    for r in view.get("reviews") or []:
+        collected.append({"author": (r.get("author") or {}).get("login") or "unknown", "ts": r.get("submittedAt") or "", "body": r.get("body") or ""})
+    try:
+        inline = json.loads(_gh("api", f"repos/{repo}/pulls/{pr_number}/comments"))
+    except (subprocess.CalledProcessError, json.JSONDecodeError):
+        inline = []
+    for ic in inline:
+        collected.append({"author": (ic.get("user") or {}).get("login") or "unknown", "ts": ic.get("created_at") or "", "body": ic.get("body") or "", "path": ic.get("path") or ""})
+    return collected
 
 
 def _configure_git_identity(env: dict[str, str], lock_path: Path) -> None:
@@ -470,17 +550,112 @@ def run_issue(repo: str, issue_number: int, item_id: str) -> str:
                 _git(base_repo, "worktree", "remove", "--force", str(worktree), check=False)
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = argv if argv is not None else sys.argv[1:]
-    if len(args) != 3:
-        print("Usage: run_issue.py <owner/repo> <issue_number> <project_item_id>", file=sys.stderr)
+def dispatch_candidates(candidates: list[dict[str, Any]], entrypoint: Path) -> int:
+    """Run all selected candidates in parallel subprocesses and wait for completion."""
+    procs: list[tuple[dict[str, Any], subprocess.Popen[bytes]]] = []
+    for item in candidates:
+        proc = subprocess.Popen(
+            [sys.executable, str(entrypoint), "--run", item["repo"], str(item["number"]), item["id"]]
+        )
+        procs.append((item, proc))
+
+    failed = False
+    for item, proc in procs:
+        code = proc.wait()
+        if code != 0:
+            print(
+                f"[poll] Worker failed for {item['repo']}#{item['number']} (exit code: {code})",
+                file=sys.stderr,
+            )
+            failed = True
+    return 1 if failed else 0
+
+
+def poll_once(env: dict[str, str]) -> int:
+    owner = env.get("PROJECT_OWNER", "").strip()
+    number = env.get("PROJECT_NUMBER", "").strip()
+    if not owner or not number:
+        print("Error: PROJECT_OWNER and PROJECT_NUMBER must be set", file=sys.stderr)
         return 1
-    try:
-        run_issue(args[0], int(args[1]), args[2])
+
+    if env.get("GH_TOKEN"):
+        os.environ["GH_TOKEN"] = env["GH_TOKEN"]
+
+    if not shutil.which("gh") or subprocess.run(["gh", "auth", "status"], check=False, capture_output=True).returncode != 0:
+        print("Error: gh is not installed or not authenticated", file=sys.stderr)
+        return 1
+
+    dry_run = (env.get("DRY_RUN") or "true").lower() == "true"
+
+    print(f"[poll] Checking GitHub Project #{number} (owner: {owner}, status: '{READY_STATUS}')")
+    raw = subprocess.check_output(
+        ["gh", "project", "item-list", number, "--owner", owner, "--limit", "200", "--format", "json"],
+        text=True,
+    )
+    candidates = select_candidates(json.loads(raw).get("items") or [], env)
+    if not candidates:
+        print("[poll] Done: no ready issues found")
         return 0
-    except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
+
+    for item in candidates:
+        tag = " [PRIORITY]" if item["priority"] == PRIORITY_VALUE else ""
+        print(f"[poll] Selected{tag}: {item['repo']}#{item['number']} - {item['title']} ({item['url']})")
+        if dry_run:
+            print(f"[poll] DRY_RUN=true, skipping execution for {item['repo']}#{item['number']} (item: {item['id']})")
+
+    if dry_run:
+        return 0
+
+    if len(candidates) > 1:
+        print(f"[poll] Dispatching {len(candidates)} issues in parallel")
+    return dispatch_candidates(candidates, Path(__file__).resolve())
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Poll GitHub Project board and orchestrate agent runs.")
+    parser.add_argument("--watch", action="store_true", help="Poll continuously until interrupted.")
+    parser.add_argument("--interval", type=int, default=None, help="Seconds between polls in --watch mode.")
+    parser.add_argument(
+        "--run",
+        nargs=3,
+        metavar=("REPO", "ISSUE_NUMBER", "ITEM_ID"),
+        help="Run a single issue directly instead of polling.",
+    )
+    args = parser.parse_args(argv)
+
+    if args.run:
+        repo, issue_number_str, item_id = args.run
+        try:
+            run_issue(repo, int(issue_number_str), item_id)
+            return 0
+        except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
+    env = load_config()
+    if not args.watch:
+        return poll_once(env)
+
+    interval = args.interval if args.interval is not None else int(env.get("POLL_INTERVAL_SECONDS") or "120")
+    stop_event = threading.Event()
+
+    def _handle_stop(signum: int, _frame: FrameType | None) -> None:
+        print(f"[poll] Received signal {signum}, shutting down...")
+        stop_event.set()
+
+    signal.signal(signal.SIGINT, _handle_stop)
+    signal.signal(signal.SIGTERM, _handle_stop)
+
+    print(f"[poll] Starting watch mode (interval: {interval}s)")
+    while not stop_event.is_set():
+        try:
+            poll_once(load_config())
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            print(f"[poll] Error during poll cycle: {exc}", file=sys.stderr)
+        stop_event.wait(interval)
+
+    print("[poll] Stopped.")
+    return 0
 
 
 if __name__ == "__main__":

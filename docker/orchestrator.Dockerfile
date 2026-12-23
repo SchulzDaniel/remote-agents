@@ -14,4 +14,4 @@ WORKDIR /app
 COPY scripts/ /app/scripts/
 
 ENV PYTHONUNBUFFERED=1
-CMD ["python3", "scripts/poll_issues.py", "--watch"]
+CMD ["python3", "scripts/main.py", "--watch"]

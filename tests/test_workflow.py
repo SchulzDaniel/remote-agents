@@ -1,4 +1,4 @@
-"""Unit tests for poll_issues.py and run_issue.py."""
+"""Unit tests for scripts/main.py."""
 
 from __future__ import annotations
 
@@ -10,8 +10,19 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
-from poll_issues import dispatch_candidates, load_config, load_env, load_harness_env, select_candidates
-from run_issue import BOT_MARKER, build_prompt, build_worker_cmd, filter_comments, load_state, save_state
+from main import (
+    BOT_MARKER,
+    build_prompt,
+    build_worker_cmd,
+    dispatch_candidates,
+    filter_comments,
+    load_config,
+    load_env,
+    load_harness_env,
+    load_state,
+    save_state,
+    select_candidates,
+)
 
 
 class TestWorkflow(unittest.TestCase):
@@ -124,7 +135,7 @@ class TestWorkflow(unittest.TestCase):
             fake_runner.write_text(
                 "import sys\n"
                 "from pathlib import Path\n"
-                f"Path({str(marker_dir)!r}, f'done-{{sys.argv[2]}}').write_text(sys.argv[1])\n",
+                f"Path({str(marker_dir)!r}, f'done-{{sys.argv[3]}}').write_text(sys.argv[2])\n",
                 encoding="utf-8",
             )
             candidates: list[dict[str, Any]] = [

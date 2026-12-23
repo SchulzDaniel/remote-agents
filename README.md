@@ -11,7 +11,7 @@ Autonomous coding agents triggered by a GitHub Project board, deployed with Dock
 ```mermaid
 flowchart LR
     Backlog --> Ready
-    Ready -->|poll_issues.py| InProgress["In progress"]
+    Ready -->|main.py| InProgress["In progress"]
     InProgress -->|Draft PR + Summary| InReview["In review"]
     InProgress -->|Question on Issue| Blocked
     InProgress -->|Error on Issue| Failed
@@ -29,7 +29,7 @@ flowchart LR
 
 ## Architecture
 
-- **Orchestrator container (`docker/orchestrator.Dockerfile`):** Lightweight Python + `git` + `gh` + `docker` CLI. Holds the GitHub token and `/var/run/docker.sock`, polls the Project board (`poll_issues.py --watch`), manages worktrees/branches/PRs, and never executes target-repo code.
+- **Orchestrator container (`docker/orchestrator.Dockerfile`):** Lightweight Python + `git` + `gh` + `docker` CLI. Holds the GitHub token and `/var/run/docker.sock`, runs `scripts/main.py --watch`, manages worktrees/branches/PRs, and never executes target-repo code.
 - **Disposable Worker container (`docker/worker.Dockerfile`):** Spawned per ticket via `docker run --rm` with only the shared work volume (`remote-agents-work:/work`), the persistent `agy` auth volume (`remote-agents-agy-auth:/root/.gemini`), and harness-specific env vars. Has **no** `docker.sock` and **no** `GH_TOKEN`.
 - **Harnesses (`scripts/harnesses/`):**
   - `agy.py`: Antigravity CLI (`agy`) adapter (`-p --output-format json --dangerously-skip-permissions` inside the isolated worker container) supporting `--resume`, `AGY_MODEL`, and `AGY_EFFORT`.
