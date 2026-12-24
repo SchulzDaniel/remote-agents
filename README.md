@@ -203,3 +203,10 @@ MYPYPATH=scripts mypy --explicit-package-bases scripts tests
 ```
 
 GitHub Actions runs [Tests](.github/workflows/test.yml) and [Linting](.github/workflows/linting.yml) automatically on pull requests and pushes to `main`.
+
+---
+
+## Security
+
+- **Trusted repositories only:** Worker containers execute the agent unattended (`--dangerously-skip-permissions`). Only run `remote-agents` against repositories where issues and PR comments come from trusted collaborators — untrusted public issues or comments are a prompt-injection vector.
+- **Host network isolation:** Isolate the Docker host (e.g., via VM firewall rules) so worker containers can reach the internet for dependencies and APIs without accessing your local/internal network.
